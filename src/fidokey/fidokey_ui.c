@@ -137,7 +137,7 @@ static void draw_key_list(bool compact)
     int row_height = compact ? 24 : 25;
     int gap = 4;
     int top = compact ? 32 : 34;
-    int visible = compact ? FK_VISIBLE_KEYS : 6;
+    int visible = FK_VISIBLE_KEYS;
 
     scan_resident_keys();
     if (key_count == 0) draw_center_in(left, left + width, top + 8, "Нет сохранённых ключей", FK_COLOR_GREY, 1);
@@ -157,7 +157,7 @@ static void draw_key_list(bool compact)
         draw_button(left, y, width, row_height, FK_COLOR_GREY, label);
     }
 
-    int nav_y = compact ? 175 : 195;
+    int nav_y = compact ? 175 : 177;
     if (key_count > (size_t)visible) {
         draw_button(compact ? 48 : 75, nav_y, 42, 22,
                     key_scroll == 0 ? FK_COLOR_GREY : FK_COLOR_BLUE, "<");
@@ -597,7 +597,7 @@ static void handle_touch(int x, int y)
         int gap = 4;
         int left = view == FK_VIEW_DASHBOARD ? 4 : 10;
         int width = view == FK_VIEW_DASHBOARD ? 150 : 300;
-        int visible = view == FK_VIEW_DASHBOARD ? FK_VISIBLE_KEYS : 6;
+        int visible = FK_VISIBLE_KEYS;
 
         if (y >= top && y < top + visible * (height + gap) && x >= left && x <= left + width) {
             int row = (y - top) / (height + gap);
@@ -618,10 +618,11 @@ static void handle_touch(int x, int y)
 
         int nav_y = view == FK_VIEW_DASHBOARD ? 175 : 195;
         if (y >= nav_y && y <= nav_y + 24) {
-            if (x < 160 && key_scroll > 0) {
+            bool previous_button = view == FK_VIEW_DASHBOARD ? x < 95 : x < 160;
+            if (previous_button && key_scroll > 0) {
                 key_scroll--;
                 if (view == FK_VIEW_KEYS) draw_keys_page(); else draw_dashboard();
-            } else if (x >= 160 && key_scroll + (size_t)visible < key_count) {
+            } else if (!previous_button && key_scroll + (size_t)visible < key_count) {
                 key_scroll++;
                 if (view == FK_VIEW_KEYS) draw_keys_page(); else draw_dashboard();
             }
@@ -655,7 +656,7 @@ static void poll_fido_status(void)
         } else if (needs_power_cycle) {
             show_status(FK_STATUS_BLOCKED);
         } else {
-            uint8_t result = ctap_resp ? ctap_resp->init.data[1] : 0;
+            uint8_t result = ctap_resp ? ctap_resp->init.data[0] : 0;
             if (new_pin_mismatches != previous_pin_mismatches || result == CTAP2_ERR_PIN_INVALID) {
                 previous_pin_mismatches = new_pin_mismatches;
                 show_status(FK_STATUS_WRONG_PIN);
