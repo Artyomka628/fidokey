@@ -221,44 +221,53 @@ bool fk_display_init(void)
     gpio_set_level(FK_LCD_RST, 1);
     vTaskDelay(pdMS_TO_TICKS(120));
 
-    lcd_command(0x01); /* Software reset */
+    /* ST7789V initialization for a 240x320 panel in landscape orientation. */
+    lcd_command(0x01); /* SWRESET */
+    vTaskDelay(pdMS_TO_TICKS(150));
+
+    lcd_command(0x11); /* SLPOUT */
     vTaskDelay(pdMS_TO_TICKS(120));
 
-    const uint8_t power1[] = {0x23};
-    const uint8_t power2[] = {0x10};
-    const uint8_t vcom1[] = {0x3E, 0x28};
-    const uint8_t vcom2[] = {0x86};
-    const uint8_t madctl[] = {0x28}; /* Landscape, BGR */
-    const uint8_t pixel_format[] = {0x55}; /* RGB565 */
-    const uint8_t frame_rate[] = {0x00, 0x18};
-    const uint8_t display_function[] = {0x08, 0x82, 0x27};
-    const uint8_t gamma[] = {0x01};
+    const uint8_t pixel_format[] = {0x55}; /* RGB565, 16 bits per pixel */
+    const uint8_t madctl[] = {0xA8};       /* Landscape rotation, BGR order */
+    const uint8_t porch_control[] = {0x08, 0x08, 0x00, 0x22, 0x22};
+    const uint8_t gate_control[] = {0x35};
+    const uint8_t vdv_vrh_enable[] = {0x01, 0xFF};
+    const uint8_t vrh_set[] = {0x0B};
+    const uint8_t vdv_set[] = {0x20};
+    const uint8_t vcom_set[] = {0x20};
+    const uint8_t vcom_offset[] = {0x20};
+    const uint8_t power_control[] = {0xA4, 0xA1};
+
+    /* ST7789-specific power, porch and voltage setup. */
+    lcd_command_data(0x3A, pixel_format, sizeof(pixel_format));       /* COLMOD */
+    lcd_command_data(0x36, madctl, sizeof(madctl));                   /* MADCTL */
+    lcd_command_data(0xB2, porch_control, sizeof(porch_control));     /* PORCTRL */
+    lcd_command_data(0xB7, gate_control, sizeof(gate_control));       /* GCTRL */
+    lcd_command_data(0xC2, vdv_vrh_enable, sizeof(vdv_vrh_enable));   /* VDVVRHEN */
+    lcd_command_data(0xC3, vrh_set, sizeof(vrh_set));                 /* VRHS */
+    lcd_command_data(0xC4, vdv_set, sizeof(vdv_set));                 /* VDVS */
+    lcd_command_data(0xBB, vcom_set, sizeof(vcom_set));               /* VCOMS */
+    lcd_command_data(0xC5, vcom_offset, sizeof(vcom_offset));         /* VCMOFSET */
+    lcd_command_data(0xD0, power_control, sizeof(power_control));     /* PWCTRL1 */
+
     const uint8_t positive_gamma[] = {
-        0x0F, 0x31, 0x2B, 0x0C, 0x0E, 0x08, 0x4E, 0xF1,
-        0x37, 0x07, 0x10, 0x03, 0x0E, 0x09, 0x00
+        0x70, 0x2C, 0x2E, 0x15, 0x10, 0x09, 0x48,
+        0x33, 0x53, 0x0B, 0x19, 0x18, 0x20, 0x25
     };
     const uint8_t negative_gamma[] = {
-        0x00, 0x0E, 0x14, 0x03, 0x11, 0x07, 0x31, 0xC1,
-        0x48, 0x08, 0x0F, 0x0C, 0x31, 0x36, 0x0F
+        0x70, 0x2C, 0x2E, 0x15, 0x10, 0x09, 0x48,
+        0x33, 0x53, 0x0B, 0x19, 0x18, 0x20, 0x25
     };
+    lcd_command_data(0xE0, positive_gamma, sizeof(positive_gamma));   /* PVGAMCTRL */
+    lcd_command_data(0xE1, negative_gamma, sizeof(negative_gamma));   /* NVGAMCTRL */
 
-    lcd_command_data(0xC0, power1, sizeof(power1));
-    lcd_command_data(0xC1, power2, sizeof(power2));
-    lcd_command_data(0xC5, vcom1, sizeof(vcom1));
-    lcd_command_data(0xC7, vcom2, sizeof(vcom2));
-    lcd_command_data(0x36, madctl, sizeof(madctl));
-    lcd_command_data(0x3A, pixel_format, sizeof(pixel_format));
-    lcd_command_data(0xB1, frame_rate, sizeof(frame_rate));
-    lcd_command_data(0xB6, display_function, sizeof(display_function));
-    lcd_command_data(0x26, gamma, sizeof(gamma));
-    lcd_command_data(0xE0, positive_gamma, sizeof(positive_gamma));
-    lcd_command_data(0xE1, negative_gamma, sizeof(negative_gamma));
-    lcd_command(0x11);
-    vTaskDelay(pdMS_TO_TICKS(120));
-    lcd_command(0x29);
+    lcd_command(0x21); /* INVON: commonly required by ST7789 IPS panels */
+    lcd_command(0x13); /* NORON */
+    lcd_command(0x29); /* DISPON */
     vTaskDelay(pdMS_TO_TICKS(20));
 
-    gpio_config_t touch_gpio = {
+        gpio_config_t touch_gpio = {
         .pin_bit_mask = 1ULL << FK_TOUCH_IRQ,
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
@@ -298,7 +307,7 @@ bool fk_display_init(void)
     fk_display_clear(FK_COLOR_BLACK);
     fk_display_flush();
     display_ready = true;
-    ESP_LOGI(TAG, "ILI9341 and XPT2046 initialized");
+    ESP_LOGI(TAG, "ST7789 and XPT2046 initialized");
     return true;
 }
 
