@@ -38,7 +38,6 @@ extern int resetPersistentPinUvAuthToken(void);
 typedef struct {
     uint16_t credential_fid;
     uint16_t rp_fid;
-    uint8_t rp_hash[32];
     uint8_t credential_count;
     char rp_id[64];
 } fk_key_item_t;
@@ -147,7 +146,6 @@ static void scan_resident_keys(void)
         item->credential_fid = credential_file->fid;
         item->rp_fid = rp_file->fid;
         item->credential_count = rp_data[0];
-        memcpy(item->rp_hash, rp_hash, sizeof(item->rp_hash));
         if (rp_len >= sizeof(item->rp_id)) {
             rp_len = sizeof(item->rp_id) - 1;
         }
@@ -704,9 +702,8 @@ static void handle_touch(int x, int y)
                     title[33] = '.'; title[34] = '.'; title[35] = '.'; title[36] = '\0';
                 }
                 char detail[64];
-                snprintf(detail, sizeof(detail), "%.46s (%u)",
-                         title, key_items[index].credential_count);
-                draw_confirmation("Удалить ключи?", detail);
+                snprintf(detail, sizeof(detail), "%.46s", title);
+                draw_confirmation("Удалить ключ?", detail);
             }
             return;
         }
