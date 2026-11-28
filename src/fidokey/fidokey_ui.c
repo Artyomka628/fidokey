@@ -999,6 +999,7 @@ static void finish_ctap_request(void)
         ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
         ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED) {
         workflow_active = false;
+        success_pending = false;
         show_status(FK_STATUS_CANCELLED);
         return;
     }
@@ -1099,6 +1100,7 @@ static void poll_fido_status(void)
     if (cancel_button && !cancel_latched) {
         cancel_latched = true;
         workflow_active = false;
+        success_pending = false;
         show_status(FK_STATUS_CANCELLED);
     }
 
@@ -1107,6 +1109,12 @@ static void poll_fido_status(void)
         if (!previous_busy || fingerprint != active_request_fingerprint) {
             active_request_fingerprint = fingerprint;
             active_request_kind = classify_current_request();
+
+            /* Any new host command extends the quiet window for a pending success. */
+            if (success_pending) {
+                workflow_last_activity = now;
+            }
+
             if (active_request_kind != FK_REQUEST_IGNORED) {
                 cancel_latched = false;
                 workflow_active = true;
