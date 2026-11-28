@@ -76,18 +76,23 @@ static void lcd_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
     uint8_t data[4];
 
-    data[0] = (uint8_t)(x0 >> 8);
-    data[1] = (uint8_t)x0;
-    data[2] = (uint8_t)(x1 >> 8);
-    data[3] = (uint8_t)x1;
-    lcd_command_data(0x2A, data, sizeof(data));
-
+    /*
+     * MADCTL.MV is set for the 320x240 landscape framebuffer.
+     * ST7789 physical column addresses are 0..239 and row addresses are
+     * 0..319, so logical X maps to RASET and logical Y maps to CASET.
+     */
     data[0] = (uint8_t)(y0 >> 8);
     data[1] = (uint8_t)y0;
     data[2] = (uint8_t)(y1 >> 8);
     data[3] = (uint8_t)y1;
-    lcd_command_data(0x2B, data, sizeof(data));
-    lcd_command(0x2C);
+    lcd_command_data(0x2A, data, sizeof(data)); /* CASET: physical columns */
+
+    data[0] = (uint8_t)(x0 >> 8);
+    data[1] = (uint8_t)x0;
+    data[2] = (uint8_t)(x1 >> 8);
+    data[3] = (uint8_t)x1;
+    lcd_command_data(0x2B, data, sizeof(data)); /* RASET: physical rows */
+    lcd_command(0x2C);                          /* RAMWR */
 }
 
 static uint32_t utf8_next(const char **text)
