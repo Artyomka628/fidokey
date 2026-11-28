@@ -37,6 +37,8 @@ extern int resetPersistentPinUvAuthToken(void);
 
 typedef struct {
     uint16_t fid;
+    uint8_t rp_hash[32];
+    uint8_t credential_count;
     char rp_id[64];
 } fk_key_item_t;
 
@@ -103,32 +105,43 @@ static void draw_footer(void)
 static void scan_resident_keys(void)
 {
     key_count = 0;
-    for (uint16_t i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
-        file_t *ef = search_dynamic_file((uint16_t)(EF_CRED + i));
-        if (!file_has_data(ef) || file_get_size(ef) < 32 + CRED_RESIDENT_LEN) continue;
 
-        uint8_t rp_hash[32];
-        memcpy(rp_hash, file_get_data(ef), sizeof(rp_hash));
-        Credential credential = { 0 };
-        if (credential_load_resident(ef, rp_hash, &credential) != 0) {
-            credential_free(&credential);
+    /*
+     * EF_RP records keep the relying-party ID and credential count in clear
+     * metadata. Reading these records avoids decrypting resident credentials
+     * (which requires a PIN-derived session key) just to draw the list.
+     */
+    for (uint16_t i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
+        file_t *rp_file = search_dynamic_file((uint16_t)(EF_RP + i));
+        if (!file_has_data(rp_file) || file_get_size(rp_file) < 33) {
+            continue;
+        }
+
+        uint8_t *data = file_get_data(rp_file);
+        uint16_t size = file_get_size(rp_file);
+        uint8_t count = data[0];
+        size_t rp_len = size - 33;
+        if (count == 0 || rp_len == 0) {
             continue;
         }
 
         if (key_count < sizeof(key_items) / sizeof(key_items[0])) {
             fk_key_item_t *item = &key_items[key_count++];
-            item->fid = ef->fid;
-            memset(item->rp_id, 0, sizeof(item->rp_id));
-            if (credential.rpId.data && credential.rpId.len) {
-                size_t len = credential.rpId.len;
-                if (len >= sizeof(item->rp_id)) len = sizeof(item->rp_id) - 1;
-                memcpy(item->rp_id, credential.rpId.data, len);
+            memset(item, 0, sizeof(*item));
+            item->fid = rp_file->fid;
+            memcpy(item->rp_hash, data + 1, sizeof(item->rp_hash));
+            item->credential_count = count;
+            if (rp_len >= sizeof(item->rp_id)) {
+                rp_len = sizeof(item->rp_id) - 1;
             }
-            if (!item->rp_id[0]) strlcpy(item->rp_id, "Unknown key", sizeof(item->rp_id));
+            memcpy(item->rp_id, data + 33, rp_len);
+            item->rp_id[rp_len] = '\\0';
         }
-        credential_free(&credential);
     }
-    if (key_scroll >= key_count) key_scroll = key_count > FK_VISIBLE_KEYS ? key_count - FK_VISIBLE_KEYS : 0;
+
+    if (key_scroll >= key_count) {
+        key_scroll = key_count > FK_VISIBLE_KEYS ? key_count - FK_VISIBLE_KEYS : 0;
+    }
 }
 
 static void draw_key_list(bool compact)
@@ -211,6 +224,33 @@ static void show_status(fk_status_t status)
     view = FK_VIEW_STATUS;
 }
 
+static void draw_circle_icon(int cx, int cy, int radius)
+{
+    for (int dy = -radius; dy <= radius; ++dy) {
+        int dx = 0;
+        while ((dx + 1) * (dx + 1) + dy * dy <= radius * radius) {
+            dx++;
+        }
+        fk_display_fill_rect(cx - dx, cy + dy, dx * 2 + 1, 1, FK_COLOR_WHITE);
+    }
+}
+
+static void draw_diamond_icon(int cx, int cy, int radius)
+{
+    for (int dy = -radius; dy <= radius; ++dy) {
+        int width = radius - (dy < 0 ? -dy : dy);
+        fk_display_fill_rect(cx - width, cy + dy, width * 2 + 1, 1, FK_COLOR_WHITE);
+    }
+}
+
+static void draw_triangle_icon(int cx, int top, int height)
+{
+    for (int row = 0; row < height; ++row) {
+        int half_width = (row * (height - 1)) / (height - 1);
+        fk_display_fill_rect(cx - half_width, top + row, half_width * 2 + 1, 1, FK_COLOR_WHITE);
+    }
+}
+
 static void draw_status(void)
 {
     uint16_t background = FK_COLOR_CYAN;
@@ -242,12 +282,24 @@ static void draw_status(void)
     }
 
     fk_display_clear(background);
-    if (!second && !third) {
-        draw_center_in(0, 320, 105, first, FK_COLOR_WHITE, 2);
+
+    if (status_screen == FK_STATUS_SUCCESS) {
+        draw_diamond_icon(160, 67, 38);
+    } else if (status_screen == FK_STATUS_WRONG_PIN ||
+               status_screen == FK_STATUS_CANCELLED ||
+               status_screen == FK_STATUS_ERROR ||
+               status_screen == FK_STATUS_BLOCKED) {
+        draw_triangle_icon(160, 28, 72);
     } else {
-        draw_center_in(0, 320, 73, first, FK_COLOR_WHITE, 2);
-        draw_center_in(0, 320, 101, second, FK_COLOR_WHITE, 2);
-        if (third) draw_center_in(0, 320, 142, third, FK_COLOR_WHITE, 1);
+        draw_circle_icon(160, 67, 35);
+    }
+
+    if (!second && !third) {
+        draw_center_in(0, 320, 137, first, FK_COLOR_WHITE, 2);
+    } else {
+        draw_center_in(0, 320, 124, first, FK_COLOR_WHITE, 2);
+        draw_center_in(0, 320, 151, second, FK_COLOR_WHITE, 2);
+        if (third) draw_center_in(0, 320, 181, third, FK_COLOR_WHITE, 1);
     }
     fk_display_flush();
     status_dirty = false;
@@ -396,46 +448,48 @@ static int commit_pin_change(const char *pin)
     return result;
 }
 
-static void delete_resident_credential(uint16_t fid)
+static void delete_resident_credentials_for_rp(uint16_t rp_fid)
 {
-    file_t *ef = search_dynamic_file(fid);
-    if (!file_has_data(ef) || file_get_size(ef) < 32) return;
+    file_t *rp_file = search_dynamic_file(rp_fid);
+    if (!file_has_data(rp_file) || file_get_size(rp_file) < 33) {
+        return;
+    }
 
     uint8_t rp_hash[32];
-    memcpy(rp_hash, file_get_data(ef), sizeof(rp_hash));
-    if (delete_file(ef) != PICOKEY_OK) return;
+    memcpy(rp_hash, file_get_data(rp_file) + 1, sizeof(rp_hash));
 
     for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
-        file_t *rp_file = search_dynamic_file((uint16_t)(EF_RP + i));
-        if (!file_has_data(rp_file) || file_get_size(rp_file) < 33) continue;
-        if (memcmp(file_get_data(rp_file) + 1, rp_hash, sizeof(rp_hash)) != 0) continue;
-
-        uint16_t size = file_get_size(rp_file);
-        if (file_get_data(rp_file)[0] <= 1) {
-            delete_file(rp_file);
-        } else {
-            uint8_t *data = calloc(1, size);
-            if (data) {
-                memcpy(data, file_get_data(rp_file), size);
-                data[0]--;
-                file_put_data(rp_file, data, size);
-                free(data);
-            }
+        file_t *credential_file = search_dynamic_file((uint16_t)(EF_CRED + i));
+        if (!file_has_data(credential_file) || file_get_size(credential_file) < 32) {
+            continue;
         }
-        break;
+        if (memcmp(file_get_data(credential_file), rp_hash, sizeof(rp_hash)) == 0) {
+            delete_file(credential_file);
+        }
     }
+
+    rp_file = search_dynamic_file(rp_fid);
+    if (file_has_data(rp_file)) {
+        delete_file(rp_file);
+    }
+
+    mbedtls_platform_zeroize(rp_hash, sizeof(rp_hash));
     low_flash_available();
 }
 
 static void delete_all_resident_credentials(void)
 {
     for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
-        file_t *ef = search_dynamic_file((uint16_t)(EF_CRED + i));
-        if (file_has_data(ef)) delete_resident_credential(ef->fid);
+        file_t *credential_file = search_dynamic_file((uint16_t)(EF_CRED + i));
+        if (file_has_data(credential_file)) {
+            delete_file(credential_file);
+        }
     }
     for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
-        file_t *ef = search_dynamic_file((uint16_t)(EF_RP + i));
-        if (file_has_data(ef)) delete_file(ef);
+        file_t *rp_file = search_dynamic_file((uint16_t)(EF_RP + i));
+        if (file_has_data(rp_file)) {
+            delete_file(rp_file);
+        }
     }
     low_flash_available();
 }
@@ -476,7 +530,7 @@ static void finish_pin_action(void)
         return;
     }
 
-    if (pin_action == FK_PIN_ACTION_DELETE) delete_resident_credential(selected_fid);
+    if (pin_action == FK_PIN_ACTION_DELETE) delete_resident_credentials_for_rp(selected_fid);
     else delete_all_resident_credentials();
 
     mbedtls_platform_zeroize(old_hash16, sizeof(old_hash16));
@@ -618,7 +672,10 @@ static void handle_touch(int x, int y)
                 if (utf8_chars(title) > 36) {
                     title[33] = '.'; title[34] = '.'; title[35] = '.'; title[36] = '\0';
                 }
-                draw_confirmation("Удалить ключ?", title);
+                char detail[64];
+                snprintf(detail, sizeof(detail), "%.46s (%u)",
+                         title, key_items[index].credential_count);
+                draw_confirmation("Удалить ключи?", detail);
             }
             return;
         }
