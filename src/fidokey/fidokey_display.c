@@ -268,9 +268,17 @@ static uint16_t touch_read_average(uint8_t command)
 
 static int map_touch(uint16_t value, int in_min, int in_max, int out_min, int out_max)
 {
-    if (value < in_min) value = in_min;
-    if (value > in_max) value = in_max;
-    return out_min + ((int)value - in_min) * (out_max - out_min) / (in_max - in_min);
+    if (in_min == in_max) {
+        return out_min;
+    }
+
+    const int lower = in_min < in_max ? in_min : in_max;
+    const int upper = in_min > in_max ? in_min : in_max;
+    int sample = value;
+    if (sample < lower) sample = lower;
+    if (sample > upper) sample = upper;
+
+    return out_min + (sample - in_min) * (out_max - out_min) / (in_max - in_min);
 }
 
 bool fk_touch_get_point(int *x, int *y)
@@ -282,14 +290,28 @@ bool fk_touch_get_point(int *x, int *y)
         return false;
     }
 
-    uint16_t raw_x = touch_read_average(0xD0);
-    uint16_t raw_y = touch_read_average(0x90);
+    /*
+     * XPT2046 channel selection: 0x90 reads the X plate and 0xD0 reads
+     * the Y plate. The previous firmware had these two commands reversed.
+     */
+    uint16_t raw_x = touch_read_average(0x90);
+    uint16_t raw_y = touch_read_average(0xD0);
     if (raw_x < 50 || raw_x > 4050 || raw_y < 50 || raw_y > 4050) {
         return false;
     }
 
-    /* Portrait rotation (0): keep the native X and Y axes in their original order. */
-    *x = map_touch(raw_x, FK_TOUCH_X_MIN, FK_TOUCH_X_MAX, 0, FK_DISPLAY_WIDTH - 1);
+    /*
+     * In the usual portrait mounting, raw X runs right-to-left while raw Y
+     * runs top-to-bottom. Reversed calibration endpoints handle the X flip.
+     */
+    *x = map_touch(raw_x, FK_TOUCH_X_MAX, FK_TOUCH_X_MIN, 0, FK_DISPLAY_WIDTH - 1);
     *y = map_touch(raw_y, FK_TOUCH_Y_MIN, FK_TOUCH_Y_MAX, 0, FK_DISPLAY_HEIGHT - 1);
+
+    static bool logged_touch;
+    if (!logged_touch) {
+        ESP_LOGI(TAG, "Touch raw: x=%u y=%u -> screen: x=%d y=%d",
+                 raw_x, raw_y, *x, *y);
+        logged_touch = true;
+    }
     return true;
 }
