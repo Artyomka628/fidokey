@@ -1169,7 +1169,7 @@ static void fidokey_ui_task(void *arg)
                 last_touch_ms = board_millis();
                 touch_start_x = x;
                 touch_start_y = y;
-                printf("FidoKey touch: x=%d y=%d\\n", x, y);
+                printf("FidoKey touch: x=%d y=%d\n", x, y);
             }
             touch_last_x = x;
             touch_last_y = y;
