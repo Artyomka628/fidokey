@@ -363,7 +363,7 @@ static void draw_status(void)
         if (third) draw_center_in(4, FK_DISPLAY_WIDTH - 4, 186, third, FK_COLOR_WHITE, 1);
     }
 
-    draw_footer();
+    /* Status pages are full-screen; navigation belongs to the home/settings pages. */
     fk_display_flush();
     status_dirty = false;
 }
@@ -692,8 +692,8 @@ static void handle_pin_touch(int x, int y)
 static void handle_touch(int x, int y)
 {
     /* Navigation remains available even while an authenticator request is active. */
-    if ((view == FK_VIEW_KEYS || view == FK_VIEW_SETTINGS ||
-         view == FK_VIEW_STATUS) && y >= FK_FOOTER_TOP) {
+    if ((view == FK_VIEW_KEYS || view == FK_VIEW_SETTINGS) &&
+        y >= FK_FOOTER_TOP) {
         if (x < FK_DISPLAY_WIDTH / 2) {
             view = FK_VIEW_SETTINGS;
             draw_settings_page();
