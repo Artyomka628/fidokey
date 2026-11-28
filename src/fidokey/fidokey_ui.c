@@ -75,6 +75,7 @@ static uint32_t status_started, last_touch_ms;
 static bool previous_busy, touch_was_down, status_dirty;
 static int touch_start_x, touch_start_y, touch_last_x, touch_last_y;
 static uint8_t previous_pin_mismatches;
+static bool startup_display_ready;
 static bool pending_old_pin_legacy;
 
 static size_t utf8_chars(const char *text)
@@ -848,8 +849,7 @@ static void fidokey_ui_task(void *arg)
 {
     (void)arg;
 
-    if (!fk_display_init()) {
-        printf("FidoKey: display initialization failed; USB FIDO remains available\n");
+    if (!startup_display_ready) {
         vTaskDelete(NULL);
         return;
     }
@@ -892,19 +892,72 @@ static void fidokey_ui_task(void *arg)
 }
 
 
+static void draw_startup_screen(void)
+{
+    fk_display_clear(FK_COLOR_BLACK);
+    fk_display_draw_rect(0, 0, FK_DISPLAY_WIDTH, FK_DISPLAY_HEIGHT, FK_COLOR_WHITE);
+    draw_center_in(4, FK_DISPLAY_WIDTH - 4, 115,
+                   "Запуск FidoKey", FK_COLOR_WHITE, 1);
+    draw_center_in(4, FK_DISPLAY_WIDTH - 4, 144,
+                   "Инициализация ключа...", FK_COLOR_GREY, 1);
+    fk_display_flush();
+}
+
+static void fidokey_startup_task(void *arg)
+{
+    TaskHandle_t caller = (TaskHandle_t)arg;
+
+    /*
+     * Keep LovyanGFX and FIDO initialization off app_main's small stack.
+     * This task finishes before app_main allows the USB service loop to run.
+     */
+    printf("FidoKey: initializing display\n");
+    startup_display_ready = fk_display_init();
+    if (startup_display_ready) {
+        draw_startup_screen();
+        printf("FidoKey: display initialized\n");
+    } else {
+        printf("FidoKey: display initialization failed\n");
+    }
+
+    printf("FidoKey: initializing authenticator storage\n");
+    init_fido();
+    printf("FidoKey: authenticator storage initialized\n");
+
+    xTaskNotifyGive(caller);
+    vTaskDelete(NULL);
+}
+
 int picokey_init(void)
 {
     /*
-     * The SDK calls this hook after installing TinyUSB but before starting
-     * the USB service loop. Initialize the FIDO storage now, not from the
-     * lower-priority display task, so the first host request cannot race
-     * the flash scan and key initialization.
+     * TinyUSB is installed, but the SDK has not started its USB processing
+     * loop yet. Wait for a dedicated, large-stack initializer so the first
+     * USB request cannot race FIDO storage initialization.
      */
-    init_fido();
-
+    TaskHandle_t caller = xTaskGetCurrentTaskHandle();
     BaseType_t result = xTaskCreatePinnedToCore(
+        fidokey_startup_task, "fidokey_startup", 12288,
+        (void *)caller, 2, NULL, ESP32_CORE0);
+    if (result != pdPASS) {
+        printf("FidoKey: failed to create startup task\n");
+        return -1;
+    }
+
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    if (!startup_display_ready) {
+        return 0;
+    }
+
+    result = xTaskCreatePinnedToCore(
         fidokey_ui_task, "fidokey_ui", 8192, NULL, 1, NULL, ESP32_CORE0);
-    return result == pdPASS ? 0 : -1;
+    if (result != pdPASS) {
+        printf("FidoKey: failed to create UI task\n");
+        return -1;
+    }
+
+    return 0;
 }
 
 
