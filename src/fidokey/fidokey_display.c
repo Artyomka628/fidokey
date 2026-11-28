@@ -298,6 +298,15 @@ bool fk_display_init(void)
     lcd_write_data(madctl, sizeof(madctl));
     lcd_end_transaction();
 
+    /*
+     * The LCD is independent from the touch controller. Bring up and flush
+     * the display before initializing touch, so a touch-side error cannot
+     * leave the already initialized LCD showing only its white backlight.
+     */
+    display_ready = true;
+    fk_display_clear(FK_COLOR_BLACK);
+    fk_display_flush();
+
     gpio_config_t touch_gpio = {
         .pin_bit_mask = 1ULL << FK_TOUCH_IRQ,
         .mode = GPIO_MODE_INPUT,
@@ -305,8 +314,9 @@ bool fk_display_init(void)
     };
     err = gpio_config(&touch_gpio);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Touch IRQ GPIO init failed: %s", esp_err_to_name(err));
-        return false;
+        ESP_LOGW(TAG, "Touch IRQ GPIO init failed; display remains available: %s",
+                 esp_err_to_name(err));
+        return true;
     }
 
     spi_bus_config_t touch_bus = {
@@ -319,8 +329,9 @@ bool fk_display_init(void)
     };
     err = spi_bus_initialize(SPI3_HOST, &touch_bus, SPI_DMA_CH_AUTO);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "Touch SPI bus init failed: %s", esp_err_to_name(err));
-        return false;
+        ESP_LOGW(TAG, "Touch SPI bus init failed; display remains available: %s",
+                 esp_err_to_name(err));
+        return true;
     }
 
     spi_device_interface_config_t touch_device = {
@@ -331,14 +342,12 @@ bool fk_display_init(void)
     };
     err = spi_bus_add_device(SPI3_HOST, &touch_device, &touch_spi);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Touch SPI device init failed: %s", esp_err_to_name(err));
-        return false;
+        ESP_LOGW(TAG, "Touch SPI device init failed; display remains available: %s",
+                 esp_err_to_name(err));
+        return true;
     }
 
-    fk_display_clear(FK_COLOR_BLACK);
-    fk_display_flush();
-    display_ready = true;
-    ESP_LOGI(TAG, "ST7789 and XPT2046 initialized");
+    ESP_LOGI(TAG, "ST7789 initialized; XPT2046 touch is available");
     return true;
 }
 
