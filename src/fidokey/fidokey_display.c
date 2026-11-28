@@ -54,22 +54,41 @@ static esp_err_t spi_write_bytes(spi_device_handle_t device, const void *data, s
     return spi_device_polling_transmit(device, &transaction);
 }
 
-static void lcd_command(uint8_t command)
+static void lcd_begin_transaction(void)
+{
+    gpio_set_level(FK_LCD_CS, 0);
+}
+
+static void lcd_end_transaction(void)
+{
+    gpio_set_level(FK_LCD_CS, 1);
+}
+
+static void lcd_write_command(uint8_t command)
 {
     gpio_set_level(FK_LCD_DC, 0);
     spi_write_bytes(lcd_spi, &command, sizeof(command));
 }
 
-static void lcd_data(const void *data, size_t length)
+static void lcd_write_data(const void *data, size_t length)
 {
     gpio_set_level(FK_LCD_DC, 1);
     spi_write_bytes(lcd_spi, data, length);
 }
 
+static void lcd_command(uint8_t command)
+{
+    lcd_begin_transaction();
+    lcd_write_command(command);
+    lcd_end_transaction();
+}
+
 static void lcd_command_data(uint8_t command, const uint8_t *data, size_t length)
 {
-    lcd_command(command);
-    lcd_data(data, length);
+    lcd_begin_transaction();
+    lcd_write_command(command);
+    lcd_write_data(data, length);
+    lcd_end_transaction();
 }
 
 static void lcd_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
@@ -77,22 +96,27 @@ static void lcd_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
     uint8_t data[4];
 
     /*
-     * MADCTL.MV is set for the 320x240 landscape framebuffer.
-     * ST7789 physical column addresses are 0..239 and row addresses are
-     * 0..319, so logical X maps to RASET and logical Y maps to CASET.
+     * Match LovyanGFX Panel_LCD: logical X is written to CASET and
+     * logical Y is written to RASET. MADCTL.MV performs the rotation.
+     * Keep CS asserted until the complete pixel stream has been sent.
      */
-    data[0] = (uint8_t)(y0 >> 8);
-    data[1] = (uint8_t)y0;
-    data[2] = (uint8_t)(y1 >> 8);
-    data[3] = (uint8_t)y1;
-    lcd_command_data(0x2A, data, sizeof(data)); /* CASET: physical columns */
+    lcd_begin_transaction();
 
     data[0] = (uint8_t)(x0 >> 8);
     data[1] = (uint8_t)x0;
     data[2] = (uint8_t)(x1 >> 8);
     data[3] = (uint8_t)x1;
-    lcd_command_data(0x2B, data, sizeof(data)); /* RASET: physical rows */
-    lcd_command(0x2C);                          /* RAMWR */
+    lcd_write_command(0x2A); /* CASET */
+    lcd_write_data(data, sizeof(data));
+
+    data[0] = (uint8_t)(y0 >> 8);
+    data[1] = (uint8_t)y0;
+    data[2] = (uint8_t)(y1 >> 8);
+    data[3] = (uint8_t)y1;
+    lcd_write_command(0x2B); /* RASET */
+    lcd_write_data(data, sizeof(data));
+
+    lcd_write_command(0x2C); /* RAMWR */
 }
 
 static uint32_t utf8_next(const char **text)
@@ -186,7 +210,8 @@ bool fk_display_init(void)
     }
 
     gpio_config_t lcd_gpio = {
-        .pin_bit_mask = (1ULL << FK_LCD_DC) | (1ULL << FK_LCD_RST),
+        .pin_bit_mask = (1ULL << FK_LCD_DC) | (1ULL << FK_LCD_RST) |
+                        (1ULL << FK_LCD_CS),
         .mode = GPIO_MODE_OUTPUT,
     };
     if (gpio_config(&lcd_gpio) != ESP_OK) {
@@ -208,9 +233,9 @@ bool fk_display_init(void)
     }
 
     spi_device_interface_config_t lcd_device = {
-        .clock_speed_hz = 40 * 1000 * 1000,
-        .mode = 0,
-        .spics_io_num = FK_LCD_CS,
+        .clock_speed_hz = 27 * 1000 * 1000,
+        .mode = 3,
+        .spics_io_num = -1,
         .queue_size = 1,
     };
     err = spi_bus_add_device(SPI2_HOST, &lcd_device, &lcd_spi);
@@ -219,60 +244,71 @@ bool fk_display_init(void)
         return false;
     }
 
-    gpio_set_level(FK_LCD_RST, 1);
-    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(FK_LCD_CS, 1);
     gpio_set_level(FK_LCD_RST, 0);
-    vTaskDelay(pdMS_TO_TICKS(20));
+    vTaskDelay(pdMS_TO_TICKS(8));
     gpio_set_level(FK_LCD_RST, 1);
-    vTaskDelay(pdMS_TO_TICKS(120));
+    vTaskDelay(pdMS_TO_TICKS(64));
 
-    /* ST7789V initialization for a 240x320 panel in landscape orientation. */
-    lcd_command(0x01); /* SWRESET */
-    vTaskDelay(pdMS_TO_TICKS(150));
-
-    lcd_command(0x11); /* SLPOUT */
-    vTaskDelay(pdMS_TO_TICKS(120));
-
-    const uint8_t pixel_format[] = {0x55}; /* RGB565, 16 bits per pixel */
-    const uint8_t madctl[] = {0xA8};       /* Landscape rotation, BGR order */
-    const uint8_t porch_control[] = {0x08, 0x08, 0x00, 0x22, 0x22};
+    /*
+     * ST7789 initialization copied from LovyanGFX Panel_ST7789.
+     * Keep CS asserted for the whole command list, as Panel_LCD does.
+     */
     const uint8_t gate_control[] = {0x35};
+    const uint8_t vcom_set[] = {0x28};
+    const uint8_t lcm_control[] = {0x0C};
     const uint8_t vdv_vrh_enable[] = {0x01, 0xFF};
-    const uint8_t vrh_set[] = {0x0B};
+    const uint8_t vrh_set[] = {0x10};
     const uint8_t vdv_set[] = {0x20};
-    const uint8_t vcom_set[] = {0x20};
-    const uint8_t vcom_offset[] = {0x20};
     const uint8_t power_control[] = {0xA4, 0xA1};
-
-    /* ST7789-specific power, porch and voltage setup. */
-    lcd_command_data(0x3A, pixel_format, sizeof(pixel_format));       /* COLMOD */
-    lcd_command_data(0x36, madctl, sizeof(madctl));                   /* MADCTL */
-    lcd_command_data(0xB2, porch_control, sizeof(porch_control));     /* PORCTRL */
-    lcd_command_data(0xB7, gate_control, sizeof(gate_control));       /* GCTRL */
-    lcd_command_data(0xC2, vdv_vrh_enable, sizeof(vdv_vrh_enable));   /* VDVVRHEN */
-    lcd_command_data(0xC3, vrh_set, sizeof(vrh_set));                 /* VRHS */
-    lcd_command_data(0xC4, vdv_set, sizeof(vdv_set));                 /* VDVS */
-    lcd_command_data(0xBB, vcom_set, sizeof(vcom_set));               /* VCOMS */
-    lcd_command_data(0xC5, vcom_offset, sizeof(vcom_offset));         /* VCMOFSET */
-    lcd_command_data(0xD0, power_control, sizeof(power_control));     /* PWCTRL1 */
+    const uint8_t ram_control[] = {0x00, 0xC0};
 
     const uint8_t positive_gamma[] = {
-        0x70, 0x2C, 0x2E, 0x15, 0x10, 0x09, 0x48,
-        0x33, 0x53, 0x0B, 0x19, 0x18, 0x20, 0x25
+        0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x32,
+        0x44, 0x42, 0x06, 0x0E, 0x12, 0x14, 0x17
     };
     const uint8_t negative_gamma[] = {
-        0x70, 0x2C, 0x2E, 0x15, 0x10, 0x09, 0x48,
-        0x33, 0x53, 0x0B, 0x19, 0x18, 0x20, 0x25
+        0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x31,
+        0x54, 0x47, 0x0E, 0x1C, 0x17, 0x1B, 0x1E
     };
-    lcd_command_data(0xE0, positive_gamma, sizeof(positive_gamma));   /* PVGAMCTRL */
-    lcd_command_data(0xE1, negative_gamma, sizeof(negative_gamma));   /* NVGAMCTRL */
 
-    lcd_command(0x21); /* INVON: commonly required by ST7789 IPS panels */
-    lcd_command(0x13); /* NORON */
-    lcd_command(0x29); /* DISPON */
-    vTaskDelay(pdMS_TO_TICKS(20));
+    lcd_begin_transaction();
+    lcd_write_command(0xB7); /* GCTRL */
+    lcd_write_data(gate_control, sizeof(gate_control));
+    lcd_write_command(0xBB); /* VCOMS */
+    lcd_write_data(vcom_set, sizeof(vcom_set));
+    lcd_write_command(0xC0); /* LCMCTRL */
+    lcd_write_data(lcm_control, sizeof(lcm_control));
+    lcd_write_command(0xC2); /* VDVVRHEN */
+    lcd_write_data(vdv_vrh_enable, sizeof(vdv_vrh_enable));
+    lcd_write_command(0xC3); /* VRHS */
+    lcd_write_data(vrh_set, sizeof(vrh_set));
+    lcd_write_command(0xC4); /* VDVSET */
+    lcd_write_data(vdv_set, sizeof(vdv_set));
+    lcd_write_command(0xD0); /* PWCTRL1 */
+    lcd_write_data(power_control, sizeof(power_control));
+    lcd_write_command(0xB0); /* RAMCTRL */
+    lcd_write_data(ram_control, sizeof(ram_control));
+    lcd_write_command(0xE0); /* PVGAMCTRL */
+    lcd_write_data(positive_gamma, sizeof(positive_gamma));
+    lcd_write_command(0xE1); /* NVGAMCTRL */
+    lcd_write_data(negative_gamma, sizeof(negative_gamma));
+    lcd_write_command(0x11); /* SLPOUT */
+    vTaskDelay(pdMS_TO_TICKS(130));
+    lcd_write_command(0x38); /* IDMOFF */
+    lcd_write_command(0x29); /* DISPON */
+    lcd_end_transaction();
 
-        gpio_config_t touch_gpio = {
+    /*
+     * Match LovyanGFX setColorDepth(16) and setRotation(1).
+     * MADCTL 0x6C = MV | MX | MH | BGR for 320x240 landscape.
+     */
+    const uint8_t pixel_format[] = {0x55};
+    const uint8_t madctl[] = {0x6C};
+    lcd_command_data(0x3A, pixel_format, sizeof(pixel_format));
+    lcd_command_data(0x36, madctl, sizeof(madctl));
+
+    gpio_config_t touch_gpio = {
         .pin_bit_mask = 1ULL << FK_TOUCH_IRQ,
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
@@ -402,9 +438,11 @@ void fk_display_flush(void)
         };
         if (spi_device_polling_transmit(lcd_spi, &transaction) != ESP_OK) {
             ESP_LOGE(TAG, "LCD transfer failed");
+            lcd_end_transaction();
             return;
         }
     }
+    lcd_end_transaction();
 }
 
 static uint16_t touch_read_adc(uint8_t command)
