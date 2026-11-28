@@ -448,15 +448,16 @@ static int commit_pin_change(const char *pin)
     return result;
 }
 
-static void delete_resident_credentials_for_rp(uint16_t rp_fid)
+static int delete_resident_credentials_for_rp(uint16_t rp_fid)
 {
     file_t *rp_file = search_dynamic_file(rp_fid);
     if (!file_has_data(rp_file) || file_get_size(rp_file) < 33) {
-        return;
+        return PICOKEY_ERR_FILE_NOT_FOUND;
     }
 
     uint8_t rp_hash[32];
     memcpy(rp_hash, file_get_data(rp_file) + 1, sizeof(rp_hash));
+    int result = PICOKEY_OK;
 
     for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
         file_t *credential_file = search_dynamic_file((uint16_t)(EF_CRED + i));
@@ -464,34 +465,40 @@ static void delete_resident_credentials_for_rp(uint16_t rp_fid)
             continue;
         }
         if (memcmp(file_get_data(credential_file), rp_hash, sizeof(rp_hash)) == 0) {
-            delete_file(credential_file);
+            if (delete_file(credential_file) != PICOKEY_OK) {
+                result = PICOKEY_EXEC_ERROR;
+            }
         }
     }
 
     rp_file = search_dynamic_file(rp_fid);
-    if (file_has_data(rp_file)) {
-        delete_file(rp_file);
+    if (file_has_data(rp_file) && delete_file(rp_file) != PICOKEY_OK) {
+        result = PICOKEY_EXEC_ERROR;
     }
 
     mbedtls_platform_zeroize(rp_hash, sizeof(rp_hash));
     low_flash_available();
+    return result;
 }
 
-static void delete_all_resident_credentials(void)
+static int delete_all_resident_credentials(void)
 {
+    int result = PICOKEY_OK;
+
     for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
         file_t *credential_file = search_dynamic_file((uint16_t)(EF_CRED + i));
-        if (file_has_data(credential_file)) {
-            delete_file(credential_file);
+        if (file_has_data(credential_file) && delete_file(credential_file) != PICOKEY_OK) {
+            result = PICOKEY_EXEC_ERROR;
         }
     }
     for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
         file_t *rp_file = search_dynamic_file((uint16_t)(EF_RP + i));
-        if (file_has_data(rp_file)) {
-            delete_file(rp_file);
+        if (file_has_data(rp_file) && delete_file(rp_file) != PICOKEY_OK) {
+            result = PICOKEY_EXEC_ERROR;
         }
     }
     low_flash_available();
+    return result;
 }
 
 static void begin_pin_entry(fk_pin_action_t action)
@@ -530,12 +537,15 @@ static void finish_pin_action(void)
         return;
     }
 
-    if (pin_action == FK_PIN_ACTION_DELETE) delete_resident_credentials_for_rp(selected_fid);
-    else delete_all_resident_credentials();
+    if (pin_action == FK_PIN_ACTION_DELETE) {
+        result = delete_resident_credentials_for_rp(selected_fid);
+    } else {
+        result = delete_all_resident_credentials();
+    }
 
     mbedtls_platform_zeroize(old_hash16, sizeof(old_hash16));
     scan_resident_keys();
-    show_status(FK_STATUS_SUCCESS);
+    show_status(result == PICOKEY_OK ? FK_STATUS_SUCCESS : FK_STATUS_ERROR);
 }
 
 static void accept_pin_step(void)
