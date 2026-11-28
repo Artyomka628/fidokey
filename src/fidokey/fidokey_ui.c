@@ -1021,9 +1021,7 @@ static void finish_ctap_request(void)
         return;
     }
 
-    if (result == CTAP2_ERR_PIN_INVALID ||
-        new_pin_mismatches != previous_pin_mismatches) {
-        previous_pin_mismatches = new_pin_mismatches;
+    if (result == CTAP2_ERR_PIN_INVALID) {
         show_status(FK_STATUS_WRONG_PIN);
     } else if (result == CTAP2_OK) {
         show_status(FK_STATUS_SUCCESS);

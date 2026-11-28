@@ -74,6 +74,8 @@ extern "C" bool fk_lgfx_init(void)
 
     display.setColorDepth(16);
     display.setRotation(0);
+    /* The framebuffer is RGB565 in little-endian memory order. */
+    display.setSwapBytes(true);
     display.fillScreen(static_cast<uint16_t>(0x0000));
 
     display_initialized = true;
