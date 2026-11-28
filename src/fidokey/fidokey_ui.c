@@ -986,7 +986,7 @@ static void finish_ctap_request(void)
     active_request_kind = FK_REQUEST_IGNORED;
     active_request_fingerprint = 0;
 
-    if (cancel_button ||
+    if (cancel_latched || cancel_button ||
         ctap_resp == NULL ||
         ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
         ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED) {
@@ -1077,9 +1077,7 @@ static void poll_fido_status(void)
     const bool busy = is_busy();
     const uint32_t now = board_millis();
 
-    if (!cancel_button) {
-        cancel_latched = false;
-    } else if (!cancel_latched) {
+    if (cancel_button && !cancel_latched) {
         cancel_latched = true;
         workflow_active = false;
         show_status(FK_STATUS_CANCELLED);
@@ -1091,6 +1089,7 @@ static void poll_fido_status(void)
             active_request_fingerprint = fingerprint;
             active_request_kind = classify_current_request();
             if (active_request_kind != FK_REQUEST_IGNORED) {
+                cancel_latched = false;
                 workflow_active = true;
                 workflow_last_activity = now;
             }
@@ -1126,6 +1125,11 @@ static void poll_fido_status(void)
         finish_ctap_request();
     }
 
+    if (cancel_latched && !is_req_button_pending()) {
+        /* The SDK's wait_button loop has finished; do not carry CANCEL into the next request. */
+        cancel_button = false;
+    }
+
     if (workflow_active) {
         if (now - workflow_last_activity > 90000) {
             /* The browser abandoned the operation without sending CTAPHID_CANCEL. */
@@ -1142,6 +1146,7 @@ static void poll_fido_status(void)
         status_screen != FK_STATUS_ENTER_PIN &&
         now - status_started > FK_STATUS_MS) {
         view = return_view;
+        cancel_latched = false;
         render_current_view();
     }
 }
