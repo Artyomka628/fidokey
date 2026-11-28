@@ -76,20 +76,6 @@ static void lcd_write_data(const void *data, size_t length)
     spi_write_bytes(lcd_spi, data, length);
 }
 
-static void lcd_command(uint8_t command)
-{
-    lcd_begin_transaction();
-    lcd_write_command(command);
-    lcd_end_transaction();
-}
-
-static void lcd_command_data(uint8_t command, const uint8_t *data, size_t length)
-{
-    lcd_begin_transaction();
-    lcd_write_command(command);
-    lcd_write_data(data, length);
-    lcd_end_transaction();
-}
 
 static void lcd_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
@@ -305,8 +291,12 @@ bool fk_display_init(void)
      */
     const uint8_t pixel_format[] = {0x55};
     const uint8_t madctl[] = {0x6C};
-    lcd_command_data(0x3A, pixel_format, sizeof(pixel_format));
-    lcd_command_data(0x36, madctl, sizeof(madctl));
+    lcd_begin_transaction();
+    lcd_write_command(0x3A); /* COLMOD */
+    lcd_write_data(pixel_format, sizeof(pixel_format));
+    lcd_write_command(0x36); /* MADCTL */
+    lcd_write_data(madctl, sizeof(madctl));
+    lcd_end_transaction();
 
     gpio_config_t touch_gpio = {
         .pin_bit_mask = 1ULL << FK_TOUCH_IRQ,
