@@ -82,11 +82,13 @@ static uint8_t pending_old_pin_hash[16];
 static uint32_t status_started, last_touch_ms;
 static bool previous_busy, touch_was_down, status_dirty;
 static int touch_start_x, touch_start_y, touch_last_x, touch_last_y;
-static uint8_t previous_pin_mismatches;
 static bool startup_display_ready;
 static bool pending_old_pin_legacy;
 static fk_request_kind_t active_request_kind = FK_REQUEST_IGNORED;
 static uint32_t active_request_fingerprint;
+static bool workflow_active;
+static bool cancel_latched;
+static uint32_t workflow_last_activity;
 
 static size_t utf8_chars(const char *text)
 {
@@ -588,7 +590,6 @@ static void finish_pin_action(void)
     uint8_t old_hash16[16] = {0};
     int result = verify_pin(pin_input, old_hash16);
     if (result != 0) {
-        previous_pin_mismatches = new_pin_mismatches;
         show_status(result == -2 ? FK_STATUS_BLOCKED : FK_STATUS_WRONG_PIN);
         pin_input_reset();
         mbedtls_platform_zeroize(old_hash16, sizeof(old_hash16));
@@ -690,7 +691,21 @@ static void handle_pin_touch(int x, int y)
 
 static void handle_touch(int x, int y)
 {
-    if (is_busy()) return;
+    /* Navigation remains available even while an authenticator request is active. */
+    if ((view == FK_VIEW_KEYS || view == FK_VIEW_SETTINGS ||
+         view == FK_VIEW_STATUS) && y >= FK_FOOTER_TOP) {
+        if (x < FK_DISPLAY_WIDTH / 2) {
+            view = FK_VIEW_SETTINGS;
+            draw_settings_page();
+        } else {
+            view = FK_VIEW_KEYS;
+            key_scroll = 0;
+            draw_keys_page();
+        }
+        return;
+    }
+
+    if (is_busy() || workflow_active) return;
 
     if (view == FK_VIEW_PIN) {
         handle_pin_touch(x, y);
@@ -703,18 +718,6 @@ static void handle_touch(int x, int y)
             status_screen != FK_STATUS_ENTER_PIN) {
             view = return_view;
             render_current_view();
-        }
-        return;
-    }
-
-    if ((view == FK_VIEW_KEYS || view == FK_VIEW_SETTINGS) && y >= FK_FOOTER_TOP) {
-        if (x < FK_DISPLAY_WIDTH / 2) {
-            view = FK_VIEW_SETTINGS;
-            draw_settings_page();
-        } else {
-            view = FK_VIEW_KEYS;
-            key_scroll = 0;
-            draw_keys_page();
         }
         return;
     }
@@ -733,9 +736,9 @@ static void handle_touch(int x, int y)
     }
 
     if (view == FK_VIEW_SETTINGS) {
-        if (y >= 44 && y <= 74) {
+        if (y >= 44 && y < 62) {
             begin_pin_entry(FK_PIN_ACTION_CHANGE);
-        } else if (y >= 82 && y <= 114) {
+        } else if (y >= 70 && y < 88) {
             return_view = FK_VIEW_SETTINGS;
             view = FK_VIEW_RESET_CONFIRM;
             draw_confirmation("Сброс ключа", "Удалить все сохранённые ключи?");
@@ -940,7 +943,7 @@ static fk_request_kind_t classify_current_request(void)
             if (!get_client_pin_subcommand(&subcommand)) return FK_REQUEST_IGNORED;
 
             switch (subcommand) {
-                case 0x02: return FK_REQUEST_IGNORED;     /* getKeyAgreement */
+                case 0x02: return FK_REQUEST_PIN_PROMPT;  /* getKeyAgreement */
                 case 0x03: return FK_REQUEST_PIN_TOKEN;  /* getPINToken */
                 case 0x04: return FK_REQUEST_PIN_CHANGE; /* setPIN */
                 case 0x05: return FK_REQUEST_PIN_CHANGE; /* changePIN */
@@ -976,85 +979,141 @@ static void show_live_status(fk_status_t status)
     }
 }
 
+
 static void finish_ctap_request(void)
 {
     const fk_request_kind_t completed_kind = active_request_kind;
     active_request_kind = FK_REQUEST_IGNORED;
     active_request_fingerprint = 0;
 
-    if (cancel_button || ctap_resp == NULL ||
+    if (cancel_button ||
+        ctap_resp == NULL ||
         ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
         ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED) {
-        cancel_button = false;
-        if (completed_kind == FK_REQUEST_USER_OPERATION ||
-            completed_kind == FK_REQUEST_PIN_CHANGE ||
-            completed_kind == FK_REQUEST_PIN_TOKEN) {
-            show_status(FK_STATUS_CANCELLED);
-        }
+        workflow_active = false;
+        show_status(FK_STATUS_CANCELLED);
         return;
     }
 
-    /* CTAP2 status is the leading byte; data[1] starts the CBOR payload. */
     const uint8_t result = ctap_resp->init.data[0];
 
-    if (needs_power_cycle || result == CTAP2_ERR_PIN_BLOCKED ||
+    if (needs_power_cycle ||
+        result == CTAP2_ERR_PIN_BLOCKED ||
         result == CTAP2_ERR_PIN_AUTH_BLOCKED) {
-        if (completed_kind == FK_REQUEST_PIN_TOKEN ||
-            completed_kind == FK_REQUEST_PIN_CHANGE) {
-            show_status(FK_STATUS_BLOCKED);
-        }
+        workflow_active = false;
+        show_status(FK_STATUS_BLOCKED);
         return;
     }
 
-    if (completed_kind == FK_REQUEST_PIN_TOKEN) {
-        if (result == CTAP2_ERR_PIN_INVALID) {
-            previous_pin_mismatches = new_pin_mismatches;
-            show_status(FK_STATUS_WRONG_PIN);
-        } else if (result != CTAP2_OK) {
-            show_status(FK_STATUS_ERROR);
-        }
-        return;
-    }
+    switch (completed_kind) {
+        case FK_REQUEST_PIN_PROMPT:
+            if (result == CTAP2_OK) {
+                workflow_active = true;
+                show_live_status(FK_STATUS_ENTER_PIN);
+            } else {
+                workflow_active = false;
+                show_status(FK_STATUS_ERROR);
+            }
+            break;
 
-    if (completed_kind != FK_REQUEST_PIN_CHANGE &&
-        completed_kind != FK_REQUEST_USER_OPERATION) {
-        return;
-    }
+        case FK_REQUEST_PIN_TOKEN:
+            if (result == CTAP2_ERR_PIN_INVALID) {
+                workflow_active = false;
+                show_status(FK_STATUS_WRONG_PIN);
+            } else if (result == CTAP2_OK) {
+                /* A valid PIN token is only an intermediate step. */
+                workflow_active = true;
+                show_live_status(FK_STATUS_PROCESSING);
+            } else {
+                workflow_active = false;
+                show_status(FK_STATUS_ERROR);
+            }
+            break;
 
-    if (result == CTAP2_ERR_PIN_INVALID) {
-        show_status(FK_STATUS_WRONG_PIN);
-    } else if (result == CTAP2_OK) {
-        show_status(FK_STATUS_SUCCESS);
-    } else {
-        show_status(FK_STATUS_ERROR);
+        case FK_REQUEST_PIN_CHANGE:
+            if (result == CTAP2_OK) {
+                /* setPIN/changePIN succeeded; the browser may still create/use a credential. */
+                workflow_active = true;
+                show_live_status(FK_STATUS_PROCESSING);
+            } else {
+                workflow_active = false;
+                show_status(result == CTAP2_ERR_PIN_INVALID ?
+                            FK_STATUS_WRONG_PIN : FK_STATUS_ERROR);
+            }
+            break;
+
+        case FK_REQUEST_USER_OPERATION:
+            if (result == CTAP2_ERR_PUAT_REQUIRED ||
+                result == CTAP2_ERR_PIN_NOT_SET ||
+                result == CTAP2_ERR_PIN_AUTH_INVALID) {
+                /* The browser must obtain/setup a PIN before retrying the operation. */
+                workflow_active = true;
+                show_live_status(FK_STATUS_ENTER_PIN);
+            } else if (result == CTAP2_ERR_PIN_INVALID) {
+                workflow_active = false;
+                show_status(FK_STATUS_WRONG_PIN);
+            } else if (result == CTAP2_OK) {
+                /* Only MakeCredential/GetAssertion completion is a terminal success. */
+                workflow_active = false;
+                show_status(FK_STATUS_SUCCESS);
+            } else if (result == CTAP2_ERR_OPERATION_PENDING ||
+                       result == CTAP2_ERR_USER_ACTION_PENDING) {
+                workflow_active = true;
+                show_live_status(FK_STATUS_PROCESSING);
+            } else {
+                workflow_active = false;
+                show_status(FK_STATUS_ERROR);
+            }
+            break;
+
+        case FK_REQUEST_IGNORED:
+        default:
+            break;
     }
 }
 
 static void poll_fido_status(void)
 {
     const bool busy = is_busy();
+    const uint32_t now = board_millis();
+
+    if (!cancel_button) {
+        cancel_latched = false;
+    } else if (!cancel_latched) {
+        cancel_latched = true;
+        workflow_active = false;
+        show_status(FK_STATUS_CANCELLED);
+    }
 
     if (busy) {
         const uint32_t fingerprint = current_request_fingerprint();
         if (!previous_busy || fingerprint != active_request_fingerprint) {
             active_request_fingerprint = fingerprint;
             active_request_kind = classify_current_request();
+            if (active_request_kind != FK_REQUEST_IGNORED) {
+                workflow_active = true;
+                workflow_last_activity = now;
+            }
         }
 
-        if (is_req_button_pending()) {
-            show_live_status(FK_STATUS_CONFIRM);
-        } else {
-            switch (active_request_kind) {
-                case FK_REQUEST_PIN_PROMPT:
-                case FK_REQUEST_PIN_TOKEN:
-                    show_live_status(FK_STATUS_ENTER_PIN);
-                    break;
-                case FK_REQUEST_PIN_CHANGE:
-                case FK_REQUEST_USER_OPERATION:
-                    show_live_status(FK_STATUS_PROCESSING);
-                    break;
-                case FK_REQUEST_IGNORED:
-                    break;
+        if (!cancel_latched) {
+            if (is_req_button_pending()) {
+                show_live_status(FK_STATUS_CONFIRM);
+            } else {
+                switch (active_request_kind) {
+                    case FK_REQUEST_PIN_PROMPT:
+                    case FK_REQUEST_USER_OPERATION:
+                        /* User-operation responses may tell us that a PIN is needed. */
+                        show_live_status(FK_STATUS_PROCESSING);
+                        break;
+                    case FK_REQUEST_PIN_TOKEN:
+                    case FK_REQUEST_PIN_CHANGE:
+                        show_live_status(FK_STATUS_PROCESSING);
+                        break;
+                    case FK_REQUEST_IGNORED:
+                    default:
+                        break;
+                }
             }
         }
 
@@ -1067,11 +1126,21 @@ static void poll_fido_status(void)
         finish_ctap_request();
     }
 
+    if (workflow_active) {
+        if (now - workflow_last_activity > 90000) {
+            /* The browser abandoned the operation without sending CTAPHID_CANCEL. */
+            workflow_active = false;
+            view = return_view;
+            render_current_view();
+        }
+        return;
+    }
+
     if (view == FK_VIEW_STATUS &&
         status_screen != FK_STATUS_CONFIRM &&
         status_screen != FK_STATUS_PROCESSING &&
         status_screen != FK_STATUS_ENTER_PIN &&
-        board_millis() - status_started > FK_STATUS_MS) {
+        now - status_started > FK_STATUS_MS) {
         view = return_view;
         render_current_view();
     }
@@ -1087,7 +1156,6 @@ static void fidokey_ui_task(void *arg)
     }
 
     scan_resident_keys();
-    previous_pin_mismatches = new_pin_mismatches;
     view = FK_VIEW_KEYS;
     draw_keys_page();
 
@@ -1101,6 +1169,7 @@ static void fidokey_ui_task(void *arg)
                 last_touch_ms = board_millis();
                 touch_start_x = x;
                 touch_start_y = y;
+                printf("FidoKey touch: x=%d y=%d\\n", x, y);
             }
             touch_last_x = x;
             touch_last_y = y;
