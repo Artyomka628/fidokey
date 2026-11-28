@@ -65,6 +65,7 @@ static uint8_t pending_old_pin_hash[16];
 static uint32_t status_started, last_touch_ms;
 static bool previous_busy, touch_was_down, status_dirty;
 static uint8_t previous_pin_mismatches;
+static bool pending_old_pin_legacy;
 
 static size_t utf8_chars(const char *text)
 {
@@ -300,6 +301,7 @@ static void draw_confirmation(const char *title, const char *detail)
 
 static int verify_pin(const char *pin, uint8_t hash16_out[16])
 {
+    pending_old_pin_legacy = false;
     if (!file_has_data(ef_pin) || file_get_size(ef_pin) < 34) return -1;
     if (needs_power_cycle || file_get_data(ef_pin)[0] == 0) return -2;
 
@@ -335,7 +337,9 @@ static int verify_pin(const char *pin, uint8_t hash16_out[16])
     low_flash_available();
     new_pin_mismatches = 0;
     needs_power_cycle = false;
-    pin_derive_session(hash16_out, 16, session_pin);
+    pending_old_pin_legacy = (offset == 2);
+    if (pending_old_pin_legacy) hash_multi(hash16_out, 16, session_pin);
+    else pin_derive_session(hash16_out, 16, session_pin);
 
     mbedtls_platform_zeroize(digest, sizeof(digest));
     mbedtls_platform_zeroize(verifier, sizeof(verifier));
@@ -346,7 +350,8 @@ static int verify_pin(const char *pin, uint8_t hash16_out[16])
 static int prepare_pin_change(const uint8_t old_hash16[16])
 {
     uint8_t keydev[32] = {0};
-    pin_derive_session(old_hash16, 16, session_pin);
+    if (pending_old_pin_legacy) hash_multi(old_hash16, 16, session_pin);
+    else pin_derive_session(old_hash16, 16, session_pin);
     int result = load_keydev(keydev);
     if (result == PICOKEY_OK) result = encrypt_keydev_f1(keydev);
     mbedtls_platform_zeroize(keydev, sizeof(keydev));
@@ -383,6 +388,7 @@ static int commit_pin_change(const char *pin)
         resetPersistentPinUvAuthToken();
         needs_power_cycle = false;
         new_pin_mismatches = 0;
+        pending_old_pin_legacy = false;
     }
 
     mbedtls_platform_zeroize(digest, sizeof(digest));
@@ -543,6 +549,7 @@ static void handle_pin_touch(int x, int y)
 
 static void handle_touch(int x, int y)
 {
+    if (is_busy()) return;
     if (view == FK_VIEW_PIN) {
         handle_pin_touch(x, y);
         return;
