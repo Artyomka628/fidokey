@@ -983,8 +983,8 @@ static void finish_ctap_request(void)
     active_request_fingerprint = 0;
 
     if (cancel_button || ctap_resp == NULL ||
-        ctap_resp->init.data[1] == CTAP2_ERR_KEEPALIVE_CANCEL ||
-        ctap_resp->init.data[1] == CTAP2_ERR_OPERATION_DENIED) {
+        ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
+        ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED) {
         cancel_button = false;
         if (completed_kind == FK_REQUEST_USER_OPERATION ||
             completed_kind == FK_REQUEST_PIN_CHANGE ||
@@ -994,7 +994,8 @@ static void finish_ctap_request(void)
         return;
     }
 
-    const uint8_t result = ctap_resp->init.data[1];
+    /* CTAP2 status is the leading byte; data[1] starts the CBOR payload. */
+    const uint8_t result = ctap_resp->init.data[0];
 
     if (needs_power_cycle || result == CTAP2_ERR_PIN_BLOCKED ||
         result == CTAP2_ERR_PIN_AUTH_BLOCKED) {
