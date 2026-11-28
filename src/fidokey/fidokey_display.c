@@ -286,7 +286,9 @@ bool fk_touch_get_point(int *x, int *y)
     if (!display_ready || touch_spi == NULL || x == NULL || y == NULL) {
         return false;
     }
+    static bool logged_touch;
     if (gpio_get_level(FK_TOUCH_IRQ) != 0) {
+        logged_touch = false;
         return false;
     }
 
@@ -307,7 +309,6 @@ bool fk_touch_get_point(int *x, int *y)
     *x = map_touch(raw_x, FK_TOUCH_X_MAX, FK_TOUCH_X_MIN, 0, FK_DISPLAY_WIDTH - 1);
     *y = map_touch(raw_y, FK_TOUCH_Y_MIN, FK_TOUCH_Y_MAX, 0, FK_DISPLAY_HEIGHT - 1);
 
-    static bool logged_touch;
     if (!logged_touch) {
         ESP_LOGI(TAG, "Touch raw: x=%u y=%u -> screen: x=%d y=%d",
                  raw_x, raw_y, *x, *y);
