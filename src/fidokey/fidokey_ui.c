@@ -32,12 +32,12 @@ extern int check_keydev_encrypted(const uint8_t pin_token[32]);
 extern int resetPinUvAuthToken(void);
 extern int resetPersistentPinUvAuthToken(void);
 
-#define FK_VISIBLE_KEYS 8
+#define FK_VISIBLE_KEYS 10
 #define FK_PIN_MAX 63
 #define FK_STATUS_MS 2600
 #define FK_LIST_TOP 40
-#define FK_LIST_ROW_HEIGHT 24
-#define FK_LIST_ROW_GAP 5
+#define FK_LIST_ROW_HEIGHT 16
+#define FK_LIST_ROW_GAP 6
 #define FK_FOOTER_TOP 272
 
 typedef struct {
@@ -48,8 +48,8 @@ typedef struct {
 } fk_key_item_t;
 
 typedef enum {
-    FK_VIEW_DASHBOARD, FK_VIEW_KEYS, FK_VIEW_SETTINGS,
-    FK_VIEW_DELETE_CONFIRM, FK_VIEW_RESET_CONFIRM, FK_VIEW_PIN, FK_VIEW_STATUS
+    FK_VIEW_KEYS, FK_VIEW_SETTINGS, FK_VIEW_DELETE_CONFIRM,
+    FK_VIEW_RESET_CONFIRM, FK_VIEW_PIN, FK_VIEW_STATUS
 } fk_view_t;
 
 typedef enum { FK_PIN_ACTION_DELETE, FK_PIN_ACTION_RESET, FK_PIN_ACTION_CHANGE } fk_pin_action_t;
@@ -201,19 +201,6 @@ static void draw_key_list(void)
 }
 
 
-static void draw_dashboard(void)
-{
-    view = FK_VIEW_KEYS;
-    fk_display_clear(FK_COLOR_BLACK);
-    fk_display_draw_rect(0, 0, FK_DISPLAY_WIDTH, FK_DISPLAY_HEIGHT, FK_COLOR_WHITE);
-    draw_center_in(0, FK_DISPLAY_WIDTH, 5, "Сохранённые ключи", FK_COLOR_WHITE, 1);
-    fk_display_draw_rect(0, 30, FK_DISPLAY_WIDTH, 1, FK_COLOR_WHITE);
-    draw_key_list();
-    draw_footer();
-    fk_display_flush();
-}
-
-
 static void draw_keys_page(void)
 {
     fk_display_clear(FK_COLOR_BLACK);
@@ -233,8 +220,8 @@ static void draw_settings_page(void)
     draw_center_in(0, FK_DISPLAY_WIDTH, 3, "Настройки", FK_COLOR_WHITE, 2);
     fk_display_draw_rect(0, 30, FK_DISPLAY_WIDTH, 1, FK_COLOR_WHITE);
 
-    draw_button(10, 44, FK_DISPLAY_WIDTH - 20, 28, FK_COLOR_GREY, "Смена пин-кода");
-    draw_button(10, 82, FK_DISPLAY_WIDTH - 20, 28, FK_COLOR_DARKRED, "Сброс ключа");
+    draw_button(7, 44, FK_DISPLAY_WIDTH - 14, 18, FK_COLOR_GREY, "Смена пин-кода");
+    draw_button(7, 70, FK_DISPLAY_WIDTH - 14, 18, FK_COLOR_DARKRED, "Сброс ключа");
     draw_footer();
     fk_display_flush();
 }
@@ -862,7 +849,7 @@ static void fidokey_ui_task(void *arg)
     (void)arg;
 
     if (!fk_display_init()) {
-        printf("FidoKey: display initialization failed; USB FIDO remains available\\n");
+        printf("FidoKey: display initialization failed; USB FIDO remains available\n");
         vTaskDelete(NULL);
         return;
     }
@@ -879,14 +866,9 @@ static void fidokey_ui_task(void *arg)
 
         if (down) {
             if (!touch_was_down) {
-                if (board_millis() - last_touch_ms > 160) {
-                    last_touch_ms = board_millis();
-                    touch_start_x = x;
-                    touch_start_y = y;
-                } else {
-                    touch_start_x = x;
-                    touch_start_y = y;
-                }
+                last_touch_ms = board_millis();
+                touch_start_x = x;
+                touch_start_y = y;
             }
             touch_last_x = x;
             touch_last_y = y;
@@ -926,8 +908,3 @@ int picokey_init(void)
 }
 
 
-{
-    BaseType_t result = xTaskCreatePinnedToCore(
-        fidokey_ui_task, "fidokey_ui", 8192, NULL, 1, NULL, ESP32_CORE0);
-    return result == pdPASS ? 0 : -1;
-}

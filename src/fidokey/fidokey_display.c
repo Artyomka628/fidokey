@@ -288,8 +288,8 @@ bool fk_touch_get_point(int *x, int *y)
         return false;
     }
 
-    /* Portrait rotation (0): map the raw touch axes to the native panel axes. */
-    *x = map_touch(raw_x, FK_TOUCH_X_MIN, FK_TOUCH_X_MAX, FK_DISPLAY_WIDTH - 1, 0);
-    *y = map_touch(raw_y, FK_TOUCH_Y_MIN, FK_TOUCH_Y_MAX, FK_DISPLAY_HEIGHT - 1, 0);
+    /* Portrait rotation (0): keep the native X and Y axes in their original order. */
+    *x = map_touch(raw_x, FK_TOUCH_X_MIN, FK_TOUCH_X_MAX, 0, FK_DISPLAY_WIDTH - 1);
+    *y = map_touch(raw_y, FK_TOUCH_Y_MIN, FK_TOUCH_Y_MAX, 0, FK_DISPLAY_HEIGHT - 1);
     return true;
 }
