@@ -1,0 +1,714 @@
+#include <stdio.h>
+#include <string.h>
+
+#include "fidokey_display.h"
+#include "pico_keys.h"
+#include "apdu.h"
+#include "crypto_utils.h"
+#include "mbedtls/platform_util.h"
+#include "mbedtls/sha256.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "fido.h"
+#include "files.h"
+#include "credential.h"
+#include "ctap.h"
+#include "hid/ctap_hid.h"
+
+extern void init_fido(void);
+extern file_t *ef_pin;
+extern uint8_t new_pin_mismatches;
+extern bool needs_power_cycle;
+extern uint8_t cbor_cmd;
+extern const uint8_t *cbor_data;
+extern size_t cbor_len;
+extern bool cancel_button;
+
+extern int load_keydev(uint8_t key[32]);
+extern int encrypt_keydev_f1(const uint8_t keydev[32]);
+extern int check_keydev_encrypted(const uint8_t pin_token[32]);
+extern int resetPinUvAuthToken(void);
+extern int resetPersistentPinUvAuthToken(void);
+
+#define FK_VISIBLE_KEYS 5
+#define FK_PIN_MAX 63
+#define FK_STATUS_MS 2600
+
+typedef struct {
+    uint16_t fid;
+    char rp_id[64];
+} fk_key_item_t;
+
+typedef enum {
+    FK_VIEW_DASHBOARD, FK_VIEW_KEYS, FK_VIEW_SETTINGS,
+    FK_VIEW_DELETE_CONFIRM, FK_VIEW_RESET_CONFIRM, FK_VIEW_PIN, FK_VIEW_STATUS
+} fk_view_t;
+
+typedef enum { FK_PIN_ACTION_DELETE, FK_PIN_ACTION_RESET, FK_PIN_ACTION_CHANGE } fk_pin_action_t;
+typedef enum { FK_PIN_STAGE_CURRENT, FK_PIN_STAGE_NEW, FK_PIN_STAGE_REPEAT } fk_pin_stage_t;
+typedef enum {
+    FK_STATUS_CONFIRM, FK_STATUS_ENTER_PIN, FK_STATUS_PROCESSING,
+    FK_STATUS_SUCCESS, FK_STATUS_WRONG_PIN, FK_STATUS_CANCELLED,
+    FK_STATUS_ERROR, FK_STATUS_BLOCKED
+} fk_status_t;
+
+static fk_view_t view = FK_VIEW_DASHBOARD;
+static fk_pin_action_t pin_action;
+static fk_pin_stage_t pin_stage;
+static fk_status_t status_screen;
+static fk_key_item_t key_items[FK_VISIBLE_KEYS * 16];
+static size_t key_count, key_scroll, pin_length;
+static uint16_t selected_fid;
+static char pin_input[FK_PIN_MAX + 1], new_pin[FK_PIN_MAX + 1];
+static uint8_t pending_old_pin_hash[16];
+static uint32_t status_started, last_touch_ms;
+static bool previous_busy, touch_was_down, status_dirty;
+static uint8_t previous_pin_mismatches;
+
+static size_t utf8_chars(const char *text)
+{
+    size_t count = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if ((*p & 0xC0) != 0x80) count++;
+    }
+    return count;
+}
+
+static void draw_center_in(int x0, int x1, int y, const char *text, uint16_t color, uint8_t scale)
+{
+    int width = (int)utf8_chars(text) * 8 * scale;
+    fk_display_draw_text(x0 + ((x1 - x0) - width) / 2, y, text, color, scale);
+}
+
+static void draw_button(int x, int y, int width, int height, uint16_t background, const char *label)
+{
+    fk_display_fill_rect(x, y, width, height, background);
+    fk_display_draw_rect(x, y, width, height, FK_COLOR_WHITE);
+    int text_width = (int)utf8_chars(label) * 8;
+    fk_display_draw_text(x + (width - text_width) / 2, y + (height - 12) / 2,
+                         label, FK_COLOR_WHITE, 1);
+}
+
+static void draw_footer(void)
+{
+    fk_display_fill_rect(0, 207, 320, 33, FK_COLOR_BLACK);
+    fk_display_draw_rect(0, 207, 320, 33, FK_COLOR_WHITE);
+    fk_display_draw_rect(159, 207, 2, 33, FK_COLOR_WHITE);
+    fk_display_fill_rect(18, 213, 30, 21, FK_COLOR_RED);
+    fk_display_fill_rect(272, 213, 30, 21, FK_COLOR_GREEN);
+}
+
+static void scan_resident_keys(void)
+{
+    key_count = 0;
+    for (uint16_t i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
+        file_t *ef = search_dynamic_file((uint16_t)(EF_CRED + i));
+        if (!file_has_data(ef) || file_get_size(ef) < 32 + CRED_RESIDENT_LEN) continue;
+
+        uint8_t rp_hash[32];
+        memcpy(rp_hash, file_get_data(ef), sizeof(rp_hash));
+        Credential credential = { 0 };
+        if (credential_load_resident(ef, rp_hash, &credential) != 0) {
+            credential_free(&credential);
+            continue;
+        }
+
+        if (key_count < sizeof(key_items) / sizeof(key_items[0])) {
+            fk_key_item_t *item = &key_items[key_count++];
+            item->fid = ef->fid;
+            memset(item->rp_id, 0, sizeof(item->rp_id));
+            if (credential.rpId.data && credential.rpId.len) {
+                size_t len = credential.rpId.len;
+                if (len >= sizeof(item->rp_id)) len = sizeof(item->rp_id) - 1;
+                memcpy(item->rp_id, credential.rpId.data, len);
+            }
+            if (!item->rp_id[0]) strlcpy(item->rp_id, "Unknown key", sizeof(item->rp_id));
+        }
+        credential_free(&credential);
+    }
+    if (key_scroll >= key_count) key_scroll = key_count > FK_VISIBLE_KEYS ? key_count - FK_VISIBLE_KEYS : 0;
+}
+
+static void draw_key_list(bool compact)
+{
+    int left = compact ? 4 : 10;
+    int width = compact ? 150 : 300;
+    int row_height = compact ? 24 : 25;
+    int gap = 4;
+    int top = compact ? 32 : 34;
+    int visible = compact ? FK_VISIBLE_KEYS : 6;
+
+    scan_resident_keys();
+    if (key_count == 0) draw_center_in(left, left + width, top + 8, "Нет сохранённых ключей", FK_COLOR_GREY, 1);
+
+    for (size_t row = 0; row < (size_t)visible && key_scroll + row < key_count; ++row) {
+        size_t index = key_scroll + row;
+        int y = top + (int)row * (row_height + gap);
+        char label[40];
+        size_t max_chars = compact ? 18 : 36;
+        strlcpy(label, key_items[index].rp_id, sizeof(label));
+        if (utf8_chars(label) > max_chars) {
+            label[max_chars - 3] = '.';
+            label[max_chars - 2] = '.';
+            label[max_chars - 1] = '.';
+            label[max_chars] = '\0';
+        }
+        draw_button(left, y, width, row_height, FK_COLOR_GREY, label);
+    }
+
+    int nav_y = compact ? 175 : 195;
+    if (key_count > (size_t)visible) {
+        draw_button(compact ? 48 : 75, nav_y, 42, 22,
+                    key_scroll == 0 ? FK_COLOR_GREY : FK_COLOR_BLUE, "<");
+        draw_button(compact ? 100 : 203, nav_y, 42, 22,
+                    key_scroll + (size_t)visible >= key_count ? FK_COLOR_GREY : FK_COLOR_BLUE, ">");
+    }
+}
+
+static void draw_dashboard(void)
+{
+    fk_display_clear(FK_COLOR_BLACK);
+    fk_display_draw_rect(0, 0, 160, 207, FK_COLOR_WHITE);
+    fk_display_draw_rect(160, 0, 160, 207, FK_COLOR_WHITE);
+    fk_display_draw_rect(0, 27, 320, 1, FK_COLOR_WHITE);
+    draw_center_in(0, 160, 4, "Сохранённые ключи", FK_COLOR_WHITE, 1);
+    draw_center_in(160, 320, 4, "Настройки", FK_COLOR_WHITE, 1);
+    draw_key_list(true);
+    draw_button(166, 42, 148, 29, FK_COLOR_GREY, "Смена пин-кода");
+    draw_button(166, 82, 148, 29, FK_COLOR_DARKRED, "Сброс ключа");
+    draw_footer();
+    fk_display_flush();
+}
+
+static void draw_keys_page(void)
+{
+    fk_display_clear(FK_COLOR_BLACK);
+    draw_center_in(0, 320, 5, "Сохранённые ключи", FK_COLOR_WHITE, 1);
+    fk_display_draw_rect(0, 24, 320, 1, FK_COLOR_WHITE);
+    draw_key_list(false);
+    draw_footer();
+    fk_display_flush();
+}
+
+static void draw_settings_page(void)
+{
+    fk_display_clear(FK_COLOR_BLACK);
+    draw_center_in(0, 320, 5, "Настройки", FK_COLOR_WHITE, 1);
+    fk_display_draw_rect(0, 24, 320, 1, FK_COLOR_WHITE);
+    draw_button(10, 48, 300, 34, FK_COLOR_GREY, "Смена пин-кода");
+    draw_button(10, 96, 300, 34, FK_COLOR_DARKRED, "Сброс ключа");
+    draw_footer();
+    fk_display_flush();
+}
+
+static void show_status(fk_status_t status)
+{
+    status_screen = status;
+    status_started = board_millis();
+    status_dirty = true;
+    view = FK_VIEW_STATUS;
+}
+
+static void draw_status(void)
+{
+    uint16_t background = FK_COLOR_CYAN;
+    const char *first = "Обработка...";
+    const char *second = NULL;
+    const char *third = NULL;
+    static char attempts[24];
+
+    switch (status_screen) {
+        case FK_STATUS_CONFIRM:
+            background = FK_COLOR_PURPLE; first = "Подтвердите,"; second = "что вы здесь"; break;
+        case FK_STATUS_ENTER_PIN:
+            background = FK_COLOR_BLUE; first = "Введите PIN-код"; break;
+        case FK_STATUS_PROCESSING:
+            background = FK_COLOR_CYAN; first = "Обработка..."; break;
+        case FK_STATUS_SUCCESS:
+            background = FK_COLOR_SUCCESS; first = "Успешно!"; break;
+        case FK_STATUS_WRONG_PIN:
+            background = FK_COLOR_ORANGE; first = "Неверный"; second = "PIN-код";
+            snprintf(attempts, sizeof(attempts), "Осталось: %u",
+                     file_has_data(ef_pin) ? file_get_data(ef_pin)[0] : 0);
+            third = attempts; break;
+        case FK_STATUS_CANCELLED:
+            background = FK_COLOR_ORANGE; first = "Аутентификация"; second = "отменена"; break;
+        case FK_STATUS_ERROR:
+            background = FK_COLOR_RED; first = "Ошибка"; break;
+        case FK_STATUS_BLOCKED:
+            background = FK_COLOR_RED; first = "Превышено"; second = "количество"; third = "попыток"; break;
+    }
+
+    fk_display_clear(background);
+    if (!second && !third) {
+        draw_center_in(0, 320, 105, first, FK_COLOR_WHITE, 2);
+    } else {
+        draw_center_in(0, 320, 73, first, FK_COLOR_WHITE, 2);
+        draw_center_in(0, 320, 101, second, FK_COLOR_WHITE, 2);
+        if (third) draw_center_in(0, 320, 142, third, FK_COLOR_WHITE, 1);
+    }
+    fk_display_flush();
+    status_dirty = false;
+}
+
+static void pin_input_reset(void)
+{
+    memset(pin_input, 0, sizeof(pin_input));
+    pin_length = 0;
+}
+
+static void draw_pin_screen(void)
+{
+    const char *heading = "Введите текущий PIN";
+    if (pin_stage == FK_PIN_STAGE_NEW) heading = "Введите новый PIN";
+    else if (pin_stage == FK_PIN_STAGE_REPEAT) heading = "Повторите новый PIN";
+
+    fk_display_clear(FK_COLOR_BLACK);
+    draw_center_in(0, 320, 8, heading, FK_COLOR_WHITE, 1);
+    char masked[FK_PIN_MAX + 1];
+    memset(masked, '*', pin_length);
+    masked[pin_length] = '\0';
+    draw_center_in(0, 320, 35, masked, FK_COLOR_WHITE, 1);
+
+    static const char *keys[4][3] = {
+        { "1", "2", "3" }, { "4", "5", "6" },
+        { "7", "8", "9" }, { "<", "0", "OK" }
+    };
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            int x = 56 + col * 70;
+            int y = 62 + row * 32;
+            uint16_t color = row == 3 && col == 2 ? FK_COLOR_SUCCESS : FK_COLOR_GREY;
+            draw_button(x, y, 62, 27, color, keys[row][col]);
+        }
+    }
+    draw_footer();
+    fk_display_flush();
+}
+
+static void draw_confirmation(const char *title, const char *detail)
+{
+    fk_display_clear(FK_COLOR_BLACK);
+    draw_center_in(0, 320, 55, title, FK_COLOR_WHITE, 2);
+    draw_center_in(0, 320, 94, detail, FK_COLOR_GREY, 1);
+    draw_button(25, 145, 120, 35, FK_COLOR_DARKRED, "Удалить");
+    draw_button(175, 145, 120, 35, FK_COLOR_GREY, "Отмена");
+    draw_footer();
+    fk_display_flush();
+}
+
+static int verify_pin(const char *pin, uint8_t hash16_out[16])
+{
+    if (!file_has_data(ef_pin) || file_get_size(ef_pin) < 34) return -1;
+    if (needs_power_cycle || file_get_data(ef_pin)[0] == 0) return -2;
+
+    uint8_t digest[32] = {0}, verifier[32] = {0}, retry_data[35] = {0};
+    mbedtls_sha256((const uint8_t *)pin, strlen(pin), digest, 0);
+    memcpy(hash16_out, digest, 16);
+
+    uint8_t offset = file_get_size(ef_pin) == 34 ? 2 : 3;
+    if (offset == 2) double_hash_pin(hash16_out, 16, verifier);
+    else pin_derive_verifier(hash16_out, 16, verifier);
+
+    if (ct_memcmp(verifier, file_get_data(ef_pin) + offset, 32) != 0) {
+        size_t size = file_get_size(ef_pin);
+        if (size > sizeof(retry_data)) size = sizeof(retry_data);
+        memcpy(retry_data, file_get_data(ef_pin), size);
+        if (retry_data[0] > 0) retry_data[0]--;
+        file_put_data(ef_pin, retry_data, (uint16_t)size);
+        low_flash_available();
+        new_pin_mismatches++;
+        int result = (new_pin_mismatches >= 3 || retry_data[0] == 0) ? -2 : 1;
+        if (result == -2) needs_power_cycle = true;
+        mbedtls_platform_zeroize(digest, sizeof(digest));
+        mbedtls_platform_zeroize(verifier, sizeof(verifier));
+        mbedtls_platform_zeroize(retry_data, sizeof(retry_data));
+        return result;
+    }
+
+    size_t size = file_get_size(ef_pin);
+    if (size > sizeof(retry_data)) size = sizeof(retry_data);
+    memcpy(retry_data, file_get_data(ef_pin), size);
+    retry_data[0] = MAX_PIN_RETRIES;
+    file_put_data(ef_pin, retry_data, (uint16_t)size);
+    low_flash_available();
+    new_pin_mismatches = 0;
+    needs_power_cycle = false;
+    pin_derive_session(hash16_out, 16, session_pin);
+
+    mbedtls_platform_zeroize(digest, sizeof(digest));
+    mbedtls_platform_zeroize(verifier, sizeof(verifier));
+    mbedtls_platform_zeroize(retry_data, sizeof(retry_data));
+    return 0;
+}
+
+static int prepare_pin_change(const uint8_t old_hash16[16])
+{
+    uint8_t keydev[32] = {0};
+    pin_derive_session(old_hash16, 16, session_pin);
+    int result = load_keydev(keydev);
+    if (result == PICOKEY_OK) result = encrypt_keydev_f1(keydev);
+    mbedtls_platform_zeroize(keydev, sizeof(keydev));
+    return result;
+}
+
+static int commit_pin_change(const char *pin)
+{
+    size_t pin_len = strlen(pin);
+    if (pin_len < 4 || pin_len > FK_PIN_MAX) return -1;
+
+    uint8_t min_pin = 4;
+    file_t *min_pin_file = search_by_fid(EF_MINPINLEN, NULL, SPECIFY_EF);
+    if (file_has_data(min_pin_file) && file_get_size(min_pin_file) > 0) {
+        min_pin = file_get_data(min_pin_file)[0];
+    }
+    if (pin_len < min_pin) return -1;
+
+    uint8_t digest[32] = {0}, record[35] = {0};
+    mbedtls_sha256((const uint8_t *)pin, pin_len, digest, 0);
+    record[0] = MAX_PIN_RETRIES;
+    record[1] = (uint8_t)pin_len;
+    record[2] = 1;
+    pin_derive_verifier(digest, 16, record + 3);
+
+    int result = file_put_data(ef_pin, record, sizeof(record));
+    if (result == PICOKEY_OK) {
+        low_flash_available();
+        pin_derive_session(digest, 16, session_pin);
+        result = check_keydev_encrypted(session_pin);
+    }
+    if (result == PICOKEY_OK) {
+        resetPinUvAuthToken();
+        resetPersistentPinUvAuthToken();
+        needs_power_cycle = false;
+        new_pin_mismatches = 0;
+    }
+
+    mbedtls_platform_zeroize(digest, sizeof(digest));
+    mbedtls_platform_zeroize(record, sizeof(record));
+    return result;
+}
+
+static void delete_resident_credential(uint16_t fid)
+{
+    file_t *ef = search_dynamic_file(fid);
+    if (!file_has_data(ef) || file_get_size(ef) < 32) return;
+
+    uint8_t rp_hash[32];
+    memcpy(rp_hash, file_get_data(ef), sizeof(rp_hash));
+    if (delete_file(ef) != PICOKEY_OK) return;
+
+    for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
+        file_t *rp_file = search_dynamic_file((uint16_t)(EF_RP + i));
+        if (!file_has_data(rp_file) || file_get_size(rp_file) < 33) continue;
+        if (memcmp(file_get_data(rp_file) + 1, rp_hash, sizeof(rp_hash)) != 0) continue;
+
+        uint16_t size = file_get_size(rp_file);
+        if (file_get_data(rp_file)[0] <= 1) {
+            delete_file(rp_file);
+        } else {
+            uint8_t *data = calloc(1, size);
+            if (data) {
+                memcpy(data, file_get_data(rp_file), size);
+                data[0]--;
+                file_put_data(rp_file, data, size);
+                free(data);
+            }
+        }
+        break;
+    }
+    low_flash_available();
+}
+
+static void delete_all_resident_credentials(void)
+{
+    for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
+        file_t *ef = search_dynamic_file((uint16_t)(EF_CRED + i));
+        if (file_has_data(ef)) delete_resident_credential(ef->fid);
+    }
+    for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
+        file_t *ef = search_dynamic_file((uint16_t)(EF_RP + i));
+        if (file_has_data(ef)) delete_file(ef);
+    }
+    low_flash_available();
+}
+
+static void begin_pin_entry(fk_pin_action_t action)
+{
+    pin_action = action;
+    pin_stage = FK_PIN_STAGE_CURRENT;
+    pin_input_reset();
+    view = FK_VIEW_PIN;
+    draw_pin_screen();
+}
+
+static void finish_pin_action(void)
+{
+    uint8_t old_hash16[16] = {0};
+    int result = verify_pin(pin_input, old_hash16);
+    if (result != 0) {
+        previous_pin_mismatches = new_pin_mismatches;
+        show_status(result == -2 ? FK_STATUS_BLOCKED : FK_STATUS_WRONG_PIN);
+        pin_input_reset();
+        mbedtls_platform_zeroize(old_hash16, sizeof(old_hash16));
+        return;
+    }
+
+    if (pin_action == FK_PIN_ACTION_CHANGE) {
+        result = prepare_pin_change(old_hash16);
+        if (result != PICOKEY_OK) {
+            show_status(FK_STATUS_ERROR);
+            pin_input_reset();
+        } else {
+            memcpy(pending_old_pin_hash, old_hash16, sizeof(pending_old_pin_hash));
+            pin_stage = FK_PIN_STAGE_NEW;
+            pin_input_reset();
+            draw_pin_screen();
+        }
+        mbedtls_platform_zeroize(old_hash16, sizeof(old_hash16));
+        return;
+    }
+
+    if (pin_action == FK_PIN_ACTION_DELETE) delete_resident_credential(selected_fid);
+    else delete_all_resident_credentials();
+
+    mbedtls_platform_zeroize(old_hash16, sizeof(old_hash16));
+    scan_resident_keys();
+    show_status(FK_STATUS_SUCCESS);
+}
+
+static void accept_pin_step(void)
+{
+    if (pin_length == 0) return;
+    pin_input[pin_length] = '\0';
+
+    if (pin_stage == FK_PIN_STAGE_CURRENT) {
+        finish_pin_action();
+        return;
+    }
+
+    if (pin_stage == FK_PIN_STAGE_NEW) {
+        if (pin_length < 4 || pin_length > FK_PIN_MAX) {
+            show_status(FK_STATUS_ERROR);
+            pin_input_reset();
+            return;
+        }
+        strlcpy(new_pin, pin_input, sizeof(new_pin));
+        pin_stage = FK_PIN_STAGE_REPEAT;
+        pin_input_reset();
+        draw_pin_screen();
+        return;
+    }
+
+    if (strcmp(new_pin, pin_input) != 0) {
+        show_status(FK_STATUS_ERROR);
+        pin_stage = FK_PIN_STAGE_NEW;
+        pin_input_reset();
+        mbedtls_platform_zeroize(new_pin, sizeof(new_pin));
+        return;
+    }
+
+    int result = commit_pin_change(new_pin);
+    mbedtls_platform_zeroize(new_pin, sizeof(new_pin));
+    mbedtls_platform_zeroize(pending_old_pin_hash, sizeof(pending_old_pin_hash));
+    pin_input_reset();
+    show_status(result == PICOKEY_OK ? FK_STATUS_SUCCESS : FK_STATUS_ERROR);
+}
+
+static void handle_pin_touch(int x, int y)
+{
+    if (y < 62 || y >= 62 + 4 * 32) return;
+    int row = (y - 62) / 32;
+    int column = (x - 56) / 70;
+    if (column < 0 || column > 2 || row < 0 || row > 3) return;
+
+    if (row == 3 && column == 2) {
+        accept_pin_step();
+        return;
+    }
+    if (row == 3 && column == 0) {
+        if (pin_length > 0) pin_input[--pin_length] = '\0';
+        draw_pin_screen();
+        return;
+    }
+
+    char digit = (row == 3 && column == 1) ? '0' : (char)('1' + row * 3 + column);
+    if (pin_length < FK_PIN_MAX) {
+        pin_input[pin_length++] = digit;
+        pin_input[pin_length] = '\0';
+        draw_pin_screen();
+    }
+}
+
+static void handle_touch(int x, int y)
+{
+    if (view == FK_VIEW_PIN) {
+        handle_pin_touch(x, y);
+        return;
+    }
+    if (view == FK_VIEW_STATUS) {
+        if (status_screen != FK_STATUS_CONFIRM && status_screen != FK_STATUS_PROCESSING &&
+            status_screen != FK_STATUS_ENTER_PIN) {
+            view = FK_VIEW_DASHBOARD;
+            draw_dashboard();
+        }
+        return;
+    }
+    if (y >= 207) {
+        if (x < 160) {
+            view = FK_VIEW_SETTINGS;
+            draw_settings_page();
+        } else {
+            view = FK_VIEW_KEYS;
+            key_scroll = 0;
+            draw_keys_page();
+        }
+        return;
+    }
+
+    if (view == FK_VIEW_DELETE_CONFIRM || view == FK_VIEW_RESET_CONFIRM) {
+        if (y >= 140 && y <= 185) {
+            if (x < 160) {
+                begin_pin_entry(view == FK_VIEW_DELETE_CONFIRM ? FK_PIN_ACTION_DELETE : FK_PIN_ACTION_RESET);
+            } else {
+                view = view == FK_VIEW_RESET_CONFIRM ? FK_VIEW_SETTINGS : FK_VIEW_DASHBOARD;
+                if (view == FK_VIEW_SETTINGS) draw_settings_page(); else draw_dashboard();
+            }
+        }
+        return;
+    }
+
+    if (view == FK_VIEW_SETTINGS || (view == FK_VIEW_DASHBOARD && x >= 160)) {
+        if ((view == FK_VIEW_DASHBOARD && y >= 42 && y <= 75) ||
+            (view == FK_VIEW_SETTINGS && y >= 48 && y <= 86)) {
+            begin_pin_entry(FK_PIN_ACTION_CHANGE);
+        } else if ((view == FK_VIEW_DASHBOARD && y >= 82 && y <= 116) ||
+                   (view == FK_VIEW_SETTINGS && y >= 96 && y <= 135)) {
+            view = FK_VIEW_RESET_CONFIRM;
+            draw_confirmation("Сброс ключа", "Удалить все сохранённые ключи?");
+        }
+        return;
+    }
+
+    if (view == FK_VIEW_KEYS || view == FK_VIEW_DASHBOARD) {
+        int top = view == FK_VIEW_DASHBOARD ? 32 : 34;
+        int height = view == FK_VIEW_DASHBOARD ? 24 : 25;
+        int gap = 4;
+        int left = view == FK_VIEW_DASHBOARD ? 4 : 10;
+        int width = view == FK_VIEW_DASHBOARD ? 150 : 300;
+        int visible = view == FK_VIEW_DASHBOARD ? FK_VISIBLE_KEYS : 6;
+
+        if (y >= top && y < top + visible * (height + gap) && x >= left && x <= left + width) {
+            int row = (y - top) / (height + gap);
+            size_t index = key_scroll + (size_t)row;
+            scan_resident_keys();
+            if (index < key_count) {
+                selected_fid = key_items[index].fid;
+                view = FK_VIEW_DELETE_CONFIRM;
+                char title[40];
+                strlcpy(title, key_items[index].rp_id, sizeof(title));
+                if (utf8_chars(title) > 36) {
+                    title[33] = '.'; title[34] = '.'; title[35] = '.'; title[36] = '\0';
+                }
+                draw_confirmation("Удалить ключ?", title);
+            }
+            return;
+        }
+
+        int nav_y = view == FK_VIEW_DASHBOARD ? 175 : 195;
+        if (y >= nav_y && y <= nav_y + 24) {
+            if (x < 160 && key_scroll > 0) {
+                key_scroll--;
+                if (view == FK_VIEW_KEYS) draw_keys_page(); else draw_dashboard();
+            } else if (x >= 160 && key_scroll + (size_t)visible < key_count) {
+                key_scroll++;
+                if (view == FK_VIEW_KEYS) draw_keys_page(); else draw_dashboard();
+            }
+        }
+    }
+}
+
+static void poll_fido_status(void)
+{
+    bool busy = is_busy();
+    if (busy) {
+        fk_status_t next = is_req_button_pending() ? FK_STATUS_CONFIRM :
+            ((cbor_cmd == CTAPHID_CBOR && cbor_data && cbor_len > 0 &&
+              cbor_data[0] == CTAP_CLIENT_PIN) ? FK_STATUS_ENTER_PIN : FK_STATUS_PROCESSING);
+        if (view != FK_VIEW_PIN && view != FK_VIEW_DELETE_CONFIRM && view != FK_VIEW_RESET_CONFIRM) {
+            if (view != FK_VIEW_STATUS || status_screen != next) {
+                status_screen = next;
+                view = FK_VIEW_STATUS;
+                status_dirty = true;
+            }
+        }
+        previous_busy = true;
+        return;
+    }
+
+    if (previous_busy) {
+        previous_busy = false;
+        if (cancel_button) {
+            cancel_button = false;
+            show_status(FK_STATUS_CANCELLED);
+        } else if (needs_power_cycle) {
+            show_status(FK_STATUS_BLOCKED);
+        } else {
+            uint8_t result = ctap_resp ? ctap_resp->init.data[1] : 0;
+            if (new_pin_mismatches != previous_pin_mismatches || result == CTAP2_ERR_PIN_INVALID) {
+                previous_pin_mismatches = new_pin_mismatches;
+                show_status(FK_STATUS_WRONG_PIN);
+            } else if (result == CTAP2_OK) {
+                show_status(FK_STATUS_SUCCESS);
+            } else if (result != 0) {
+                show_status(FK_STATUS_ERROR);
+            } else {
+                show_status(FK_STATUS_SUCCESS);
+            }
+        }
+    }
+
+    if (view == FK_VIEW_STATUS && status_screen != FK_STATUS_CONFIRM &&
+        status_screen != FK_STATUS_PROCESSING && status_screen != FK_STATUS_ENTER_PIN &&
+        board_millis() - status_started > FK_STATUS_MS) {
+        view = FK_VIEW_DASHBOARD;
+        draw_dashboard();
+    }
+}
+
+static void fidokey_ui_task(void *arg)
+{
+    (void)arg;
+    if (!fk_display_init()) {
+        printf("FidoKey: display initialization failed\n");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    init_fido();
+    scan_resident_keys();
+    previous_pin_mismatches = new_pin_mismatches;
+    draw_dashboard();
+
+    for (;;) {
+        int x = 0, y = 0;
+        bool down = fk_touch_get_point(&x, &y);
+        if (down && !touch_was_down && board_millis() - last_touch_ms > 160) {
+            last_touch_ms = board_millis();
+            handle_touch(x, y);
+        }
+        touch_was_down = down;
+
+        poll_fido_status();
+        if (view == FK_VIEW_STATUS && status_dirty) draw_status();
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+}
+
+int picokey_init(void)
+{
+    BaseType_t result = xTaskCreatePinnedToCore(
+        fidokey_ui_task, "fidokey_ui", 8192, NULL, 1, NULL, ESP32_CORE0);
+    return result == pdPASS ? 0 : -1;
+}

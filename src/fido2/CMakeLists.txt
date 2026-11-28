@@ -1,6 +1,30 @@
-idf_component_register(
-    SRCS ${SOURCES}
-    INCLUDE_DIRS . ../../pico-keys-sdk/src ../../pico-keys-sdk/src/fs ../../pico-keys-sdk/src/rng ../../pico-keys-sdk/src/usb  ../../pico-keys-sdk/tinycbor/src ../../pico-fido/src ../../pico-openpgp/src
-    REQUIRES esp_tinyusb mbedtls efuse
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+execute_process(
+    COMMAND "\${Python3_EXECUTABLE}" "\${CMAKE_CURRENT_LIST_DIR}/../fidokey/unpack_font.py"
+    RESULT_VARIABLE FK_FONT_RESULT
 )
-idf_component_set_property(${COMPONENT_NAME} WHOLE_ARCHIVE ON)
+if(NOT FK_FONT_RESULT EQUAL 0)
+    message(FATAL_ERROR "Could not unpack FidoKey display font")
+endif()
+
+idf_component_register(
+    SRCS
+        \${SOURCES}
+        \${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_display.c
+        \${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_ui.c
+    INCLUDE_DIRS
+        .
+        ../fidokey
+        ../../pico-keys-sdk/src
+        ../../pico-keys-sdk/src/fs
+        ../../pico-keys-sdk/src/rng
+        ../../pico-keys-sdk/src/usb
+        ../../pico-keys-sdk/src/led
+        ../../pico-keys-sdk/tinycbor/src
+        ../../pico-fido/src
+        ../../pico-fido/src/fido
+        ../../pico-openpgp/src
+        ../../pico-openpgp/src/openpgp
+    REQUIRES esp_tinyusb mbedtls efuse driver
+)
+idf_component_set_property(\${COMPONENT_NAME} WHOLE_ARCHIVE ON)
