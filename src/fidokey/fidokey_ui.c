@@ -60,7 +60,7 @@ static fk_view_t view = FK_VIEW_DASHBOARD;
 static fk_pin_action_t pin_action;
 static fk_pin_stage_t pin_stage;
 static fk_status_t status_screen;
-static fk_key_item_t key_items[FK_VISIBLE_KEYS * 16];
+static fk_key_item_t key_items[MAX_RESIDENT_CREDENTIALS];
 static size_t key_count, key_scroll, pin_length;
 static uint16_t selected_fid;
 static uint16_t selected_rp_fid;
