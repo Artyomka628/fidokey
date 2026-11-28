@@ -3,8 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define FK_DISPLAY_WIDTH 320
-#define FK_DISPLAY_HEIGHT 240
+#define FK_DISPLAY_WIDTH 240
+#define FK_DISPLAY_HEIGHT 320
 
 bool fk_display_init(void);
 void fk_display_clear(uint16_t color);

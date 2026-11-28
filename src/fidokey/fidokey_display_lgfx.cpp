@@ -73,11 +73,11 @@ extern "C" bool fk_lgfx_init(void)
     }
 
     display.setColorDepth(16);
-    display.setRotation(1);
+    display.setRotation(0);
     display.fillScreen(static_cast<uint16_t>(0x0000));
 
     display_initialized = true;
-    ESP_LOGI(TAG, "ST7789 ready: SPI2, mode 3, 27 MHz, landscape 320x240");
+    ESP_LOGI(TAG, "ST7789 ready: SPI2, mode 3, 27 MHz, portrait 240x320");
     return true;
 }
 
