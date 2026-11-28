@@ -35,6 +35,7 @@ extern int resetPersistentPinUvAuthToken(void);
 #define FK_VISIBLE_KEYS 10
 #define FK_PIN_MAX 63
 #define FK_STATUS_MS 2600
+#define FK_WORKFLOW_SETTLE_MS 1000
 #define FK_LIST_TOP 40
 #define FK_LIST_ROW_HEIGHT 16
 #define FK_LIST_ROW_GAP 6
@@ -65,7 +66,8 @@ typedef enum {
     FK_REQUEST_PIN_PROMPT,
     FK_REQUEST_PIN_TOKEN,
     FK_REQUEST_PIN_CHANGE,
-    FK_REQUEST_USER_OPERATION
+    FK_REQUEST_USER_OPERATION,
+    FK_REQUEST_NEXT_ASSERTION
 } fk_request_kind_t;
 
 static fk_view_t view = FK_VIEW_KEYS;
@@ -88,6 +90,7 @@ static fk_request_kind_t active_request_kind = FK_REQUEST_IGNORED;
 static uint32_t active_request_fingerprint;
 static bool workflow_active;
 static bool cancel_latched;
+static bool success_pending;
 static uint32_t workflow_last_activity;
 
 static size_t utf8_chars(const char *text)
@@ -944,9 +947,9 @@ static fk_request_kind_t classify_current_request(void)
 
             switch (subcommand) {
                 case 0x02: return FK_REQUEST_PIN_PROMPT;  /* getKeyAgreement */
-                case 0x03: return FK_REQUEST_PIN_TOKEN;  /* getPINToken */
-                case 0x04: return FK_REQUEST_PIN_CHANGE; /* setPIN */
-                case 0x05: return FK_REQUEST_PIN_CHANGE; /* changePIN */
+                case 0x03: return FK_REQUEST_PIN_CHANGE; /* setPIN */
+                case 0x04: return FK_REQUEST_PIN_CHANGE; /* changePIN */
+                case 0x05: return FK_REQUEST_PIN_TOKEN;  /* getPINToken */
                 case 0x09: return FK_REQUEST_PIN_TOKEN;  /* token with permissions */
                 default: return FK_REQUEST_IGNORED;
             }
@@ -954,9 +957,14 @@ static fk_request_kind_t classify_current_request(void)
 
         case CTAP_MAKE_CREDENTIAL:
         case CTAP_GET_ASSERTION:
+            return FK_REQUEST_USER_OPERATION;
+
+        case CTAP_GET_NEXT_ASSERTION:
+            return FK_REQUEST_NEXT_ASSERTION;
+
         case CTAP_RESET:
         case CTAP_CREDENTIAL_MGMT:
-            return FK_REQUEST_USER_OPERATION;
+            return FK_REQUEST_IGNORED;
 
         default:
             return FK_REQUEST_IGNORED;
@@ -1043,25 +1051,36 @@ static void finish_ctap_request(void)
             break;
 
         case FK_REQUEST_USER_OPERATION:
+        case FK_REQUEST_NEXT_ASSERTION:
             if (result == CTAP2_ERR_PUAT_REQUIRED ||
                 result == CTAP2_ERR_PIN_NOT_SET ||
                 result == CTAP2_ERR_PIN_AUTH_INVALID) {
                 /* The browser must obtain/setup a PIN before retrying the operation. */
                 workflow_active = true;
+                success_pending = false;
                 show_live_status(FK_STATUS_ENTER_PIN);
             } else if (result == CTAP2_ERR_PIN_INVALID) {
                 workflow_active = false;
+                success_pending = false;
                 show_status(FK_STATUS_WRONG_PIN);
             } else if (result == CTAP2_OK) {
-                /* Only MakeCredential/GetAssertion completion is a terminal success. */
-                workflow_active = false;
-                show_status(FK_STATUS_SUCCESS);
+                /*
+                 * MakeCredential/GetAssertion is only a success candidate here.
+                 * Keep the workflow open briefly so chained CTAP requests (notably
+                 * GetNextAssertion) cannot produce a sequence of success screens.
+                 */
+                workflow_active = true;
+                success_pending = true;
+                workflow_last_activity = board_millis();
+                show_live_status(FK_STATUS_PROCESSING);
             } else if (result == CTAP2_ERR_OPERATION_PENDING ||
                        result == CTAP2_ERR_USER_ACTION_PENDING) {
                 workflow_active = true;
+                success_pending = false;
                 show_live_status(FK_STATUS_PROCESSING);
             } else {
                 workflow_active = false;
+                success_pending = false;
                 show_status(FK_STATUS_ERROR);
             }
             break;
@@ -1092,6 +1111,9 @@ static void poll_fido_status(void)
                 cancel_latched = false;
                 workflow_active = true;
                 workflow_last_activity = now;
+                if (active_request_kind != FK_REQUEST_NEXT_ASSERTION) {
+                    success_pending = false;
+                }
             }
         }
 
@@ -1131,8 +1153,16 @@ static void poll_fido_status(void)
     }
 
     if (workflow_active) {
+        if (success_pending && now - workflow_last_activity >= FK_WORKFLOW_SETTLE_MS) {
+            success_pending = false;
+            workflow_active = false;
+            show_status(FK_STATUS_SUCCESS);
+            return;
+        }
+
         if (now - workflow_last_activity > 90000) {
             /* The browser abandoned the operation without sending CTAPHID_CANCEL. */
+            success_pending = false;
             workflow_active = false;
             view = return_view;
             render_current_view();
