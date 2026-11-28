@@ -12,3 +12,8 @@
     path = pico-keys-sdk
     url = https://github.com/librekeys/pico-keys-sdk.git
     branch = main
+
+[submodule "LovyanGFX"]
+    path = LovyanGFX
+    url = https://github.com/lovyan03/LovyanGFX.git
+    branch = master

@@ -26,6 +26,7 @@ if(ESP_PLATFORM)
         src/fido2
         pico-keys-sdk/src
         pico-keys-sdk/config/esp32/components
+        ${CMAKE_CURRENT_LIST_DIR}/LovyanGFX
     )
     include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 else()

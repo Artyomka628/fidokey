@@ -8,17 +8,8 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
 #include "fk_font8x12.h"
-
-#define FK_LCD_MISO GPIO_NUM_16
-#define FK_LCD_SCLK GPIO_NUM_17
-#define FK_LCD_MOSI GPIO_NUM_18
-#define FK_LCD_DC   GPIO_NUM_8
-#define FK_LCD_RST  GPIO_NUM_9
-#define FK_LCD_CS   GPIO_NUM_10
 
 #define FK_TOUCH_IRQ  GPIO_NUM_4
 #define FK_TOUCH_MISO GPIO_NUM_5
@@ -32,78 +23,13 @@
 #define FK_TOUCH_Y_MIN 250
 #define FK_TOUCH_Y_MAX 3800
 
-#define FK_DMA_LINES 8
-
 static const char *TAG = "fidokey_display";
-static spi_device_handle_t lcd_spi;
 static spi_device_handle_t touch_spi;
 static uint16_t *framebuffer;
-static uint8_t *dma_buffer;
 static bool display_ready;
 
-static esp_err_t spi_write_bytes(spi_device_handle_t device, const void *data, size_t length)
-{
-    if (length == 0) {
-        return ESP_OK;
-    }
-
-    spi_transaction_t transaction = {
-        .length = length * 8,
-        .tx_buffer = data,
-    };
-    return spi_device_polling_transmit(device, &transaction);
-}
-
-static void lcd_begin_transaction(void)
-{
-    gpio_set_level(FK_LCD_CS, 0);
-}
-
-static void lcd_end_transaction(void)
-{
-    gpio_set_level(FK_LCD_CS, 1);
-}
-
-static void lcd_write_command(uint8_t command)
-{
-    gpio_set_level(FK_LCD_DC, 0);
-    spi_write_bytes(lcd_spi, &command, sizeof(command));
-}
-
-static void lcd_write_data(const void *data, size_t length)
-{
-    gpio_set_level(FK_LCD_DC, 1);
-    spi_write_bytes(lcd_spi, data, length);
-}
-
-
-static void lcd_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
-{
-    uint8_t data[4];
-
-    /*
-     * Match LovyanGFX Panel_LCD: logical X is written to CASET and
-     * logical Y is written to RASET. MADCTL.MV performs the rotation.
-     * Keep CS asserted until the complete pixel stream has been sent.
-     */
-    lcd_begin_transaction();
-
-    data[0] = (uint8_t)(x0 >> 8);
-    data[1] = (uint8_t)x0;
-    data[2] = (uint8_t)(x1 >> 8);
-    data[3] = (uint8_t)x1;
-    lcd_write_command(0x2A); /* CASET */
-    lcd_write_data(data, sizeof(data));
-
-    data[0] = (uint8_t)(y0 >> 8);
-    data[1] = (uint8_t)y0;
-    data[2] = (uint8_t)(y1 >> 8);
-    data[3] = (uint8_t)y1;
-    lcd_write_command(0x2B); /* RASET */
-    lcd_write_data(data, sizeof(data));
-
-    lcd_write_command(0x2C); /* RAMWR */
-}
+extern bool fk_lgfx_init(void);
+extern void fk_lgfx_flush(const uint16_t *pixels);
 
 static uint32_t utf8_next(const char **text)
 {
@@ -188,121 +114,16 @@ bool fk_display_init(void)
         framebuffer = heap_caps_calloc(FK_DISPLAY_WIDTH * FK_DISPLAY_HEIGHT,
                                        sizeof(uint16_t), MALLOC_CAP_8BIT);
     }
-    dma_buffer = heap_caps_malloc(FK_DISPLAY_WIDTH * FK_DMA_LINES * 2,
-                                  MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (framebuffer == NULL || dma_buffer == NULL) {
-        ESP_LOGE(TAG, "Not enough memory for display buffers");
+    if (framebuffer == NULL) {
+        ESP_LOGE(TAG, "Not enough memory for the display framebuffer");
         return false;
     }
 
-    gpio_config_t lcd_gpio = {
-        .pin_bit_mask = (1ULL << FK_LCD_DC) | (1ULL << FK_LCD_RST) |
-                        (1ULL << FK_LCD_CS),
-        .mode = GPIO_MODE_OUTPUT,
-    };
-    if (gpio_config(&lcd_gpio) != ESP_OK) {
+    if (!fk_lgfx_init()) {
+        ESP_LOGE(TAG, "LovyanGFX ST7789 initialization failed");
         return false;
     }
 
-    spi_bus_config_t lcd_bus = {
-        .mosi_io_num = FK_LCD_MOSI,
-        .miso_io_num = FK_LCD_MISO,
-        .sclk_io_num = FK_LCD_SCLK,
-        .quadwp_io_num = -1,
-        .quadhd_io_num = -1,
-        .max_transfer_sz = FK_DISPLAY_WIDTH * FK_DMA_LINES * 2,
-    };
-    esp_err_t err = spi_bus_initialize(SPI2_HOST, &lcd_bus, SPI_DMA_CH_AUTO);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "LCD SPI bus init failed: %s", esp_err_to_name(err));
-        return false;
-    }
-
-    spi_device_interface_config_t lcd_device = {
-        .clock_speed_hz = 27 * 1000 * 1000,
-        .mode = 3,
-        .spics_io_num = -1,
-        .queue_size = 1,
-    };
-    err = spi_bus_add_device(SPI2_HOST, &lcd_device, &lcd_spi);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "LCD SPI device init failed: %s", esp_err_to_name(err));
-        return false;
-    }
-
-    gpio_set_level(FK_LCD_CS, 1);
-    gpio_set_level(FK_LCD_RST, 0);
-    vTaskDelay(pdMS_TO_TICKS(8));
-    gpio_set_level(FK_LCD_RST, 1);
-    vTaskDelay(pdMS_TO_TICKS(64));
-
-    /*
-     * ST7789 initialization copied from LovyanGFX Panel_ST7789.
-     * Keep CS asserted for the whole command list, as Panel_LCD does.
-     */
-    const uint8_t gate_control[] = {0x35};
-    const uint8_t vcom_set[] = {0x28};
-    const uint8_t lcm_control[] = {0x0C};
-    const uint8_t vdv_vrh_enable[] = {0x01, 0xFF};
-    const uint8_t vrh_set[] = {0x10};
-    const uint8_t vdv_set[] = {0x20};
-    const uint8_t power_control[] = {0xA4, 0xA1};
-    const uint8_t ram_control[] = {0x00, 0xC0};
-
-    const uint8_t positive_gamma[] = {
-        0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x32,
-        0x44, 0x42, 0x06, 0x0E, 0x12, 0x14, 0x17
-    };
-    const uint8_t negative_gamma[] = {
-        0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x31,
-        0x54, 0x47, 0x0E, 0x1C, 0x17, 0x1B, 0x1E
-    };
-
-    lcd_begin_transaction();
-    lcd_write_command(0xB7); /* GCTRL */
-    lcd_write_data(gate_control, sizeof(gate_control));
-    lcd_write_command(0xBB); /* VCOMS */
-    lcd_write_data(vcom_set, sizeof(vcom_set));
-    lcd_write_command(0xC0); /* LCMCTRL */
-    lcd_write_data(lcm_control, sizeof(lcm_control));
-    lcd_write_command(0xC2); /* VDVVRHEN */
-    lcd_write_data(vdv_vrh_enable, sizeof(vdv_vrh_enable));
-    lcd_write_command(0xC3); /* VRHS */
-    lcd_write_data(vrh_set, sizeof(vrh_set));
-    lcd_write_command(0xC4); /* VDVSET */
-    lcd_write_data(vdv_set, sizeof(vdv_set));
-    lcd_write_command(0xD0); /* PWCTRL1 */
-    lcd_write_data(power_control, sizeof(power_control));
-    lcd_write_command(0xB0); /* RAMCTRL */
-    lcd_write_data(ram_control, sizeof(ram_control));
-    lcd_write_command(0xE0); /* PVGAMCTRL */
-    lcd_write_data(positive_gamma, sizeof(positive_gamma));
-    lcd_write_command(0xE1); /* NVGAMCTRL */
-    lcd_write_data(negative_gamma, sizeof(negative_gamma));
-    lcd_write_command(0x11); /* SLPOUT */
-    vTaskDelay(pdMS_TO_TICKS(130));
-    lcd_write_command(0x38); /* IDMOFF */
-    lcd_write_command(0x29); /* DISPON */
-    lcd_end_transaction();
-
-    /*
-     * Match LovyanGFX setColorDepth(16) and setRotation(1).
-     * MADCTL 0x6C = MV | MX | MH | BGR for 320x240 landscape.
-     */
-    const uint8_t pixel_format[] = {0x55};
-    const uint8_t madctl[] = {0x6C};
-    lcd_begin_transaction();
-    lcd_write_command(0x3A); /* COLMOD */
-    lcd_write_data(pixel_format, sizeof(pixel_format));
-    lcd_write_command(0x36); /* MADCTL */
-    lcd_write_data(madctl, sizeof(madctl));
-    lcd_end_transaction();
-
-    /*
-     * The LCD is independent from the touch controller. Bring up and flush
-     * the display before initializing touch, so a touch-side error cannot
-     * leave the already initialized LCD showing only its white backlight.
-     */
     display_ready = true;
     fk_display_clear(FK_COLOR_BLACK);
     fk_display_flush();
@@ -312,7 +133,7 @@ bool fk_display_init(void)
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
     };
-    err = gpio_config(&touch_gpio);
+    esp_err_t err = gpio_config(&touch_gpio);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Touch IRQ GPIO init failed; display remains available: %s",
                  esp_err_to_name(err));
@@ -414,34 +235,11 @@ void fk_display_draw_text(int x, int y, const char *text, uint16_t color, uint8_
 
 void fk_display_flush(void)
 {
-    if (!display_ready && (lcd_spi == NULL || framebuffer == NULL || dma_buffer == NULL)) {
+    if (!display_ready || framebuffer == NULL) {
         return;
     }
 
-    lcd_set_window(0, 0, FK_DISPLAY_WIDTH - 1, FK_DISPLAY_HEIGHT - 1);
-    gpio_set_level(FK_LCD_DC, 1);
-
-    for (int row = 0; row < FK_DISPLAY_HEIGHT; row += FK_DMA_LINES) {
-        int lines = FK_DISPLAY_HEIGHT - row;
-        if (lines > FK_DMA_LINES) lines = FK_DMA_LINES;
-        size_t pixels = (size_t)lines * FK_DISPLAY_WIDTH;
-        for (size_t i = 0; i < pixels; i++) {
-            uint16_t pixel = framebuffer[(size_t)row * FK_DISPLAY_WIDTH + i];
-            dma_buffer[i * 2] = (uint8_t)(pixel >> 8);
-            dma_buffer[i * 2 + 1] = (uint8_t)pixel;
-        }
-
-        spi_transaction_t transaction = {
-            .length = pixels * 16,
-            .tx_buffer = dma_buffer,
-        };
-        if (spi_device_polling_transmit(lcd_spi, &transaction) != ESP_OK) {
-            ESP_LOGE(TAG, "LCD transfer failed");
-            lcd_end_transaction();
-            return;
-        }
-    }
-    lcd_end_transaction();
+    fk_lgfx_flush(framebuffer);
 }
 
 static uint16_t touch_read_adc(uint8_t command)

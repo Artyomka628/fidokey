@@ -11,6 +11,7 @@ idf_component_register(
     SRCS
         ${SOURCES}
         ${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_display.c
+        ${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_display_lgfx.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_ui.c
     INCLUDE_DIRS
         .
@@ -25,6 +26,6 @@ idf_component_register(
         ../../pico-fido/src/fido
         ../../pico-openpgp/src
         ../../pico-openpgp/src/openpgp
-    REQUIRES esp_tinyusb mbedtls efuse driver
+    REQUIRES esp_tinyusb mbedtls efuse driver LovyanGFX
 )
 idf_component_set_property(${COMPONENT_NAME} WHOLE_ARCHIVE ON)
