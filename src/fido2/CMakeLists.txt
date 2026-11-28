@@ -1,6 +1,6 @@
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 execute_process(
-    COMMAND "\${Python3_EXECUTABLE}" "\${CMAKE_CURRENT_LIST_DIR}/../fidokey/unpack_font.py"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/../fidokey/unpack_font.py"
     RESULT_VARIABLE FK_FONT_RESULT
 )
 if(NOT FK_FONT_RESULT EQUAL 0)
@@ -9,9 +9,9 @@ endif()
 
 idf_component_register(
     SRCS
-        \${SOURCES}
-        \${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_display.c
-        \${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_ui.c
+        ${SOURCES}
+        ${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_display.c
+        ${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_ui.c
     INCLUDE_DIRS
         .
         ../fidokey
@@ -27,4 +27,4 @@ idf_component_register(
         ../../pico-openpgp/src/openpgp
     REQUIRES esp_tinyusb mbedtls efuse driver
 )
-idf_component_set_property(\${COMPONENT_NAME} WHOLE_ARCHIVE ON)
+idf_component_set_property(${COMPONENT_NAME} WHOLE_ARCHIVE ON)
