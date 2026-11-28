@@ -36,7 +36,8 @@ extern int resetPersistentPinUvAuthToken(void);
 #define FK_STATUS_MS 2600
 
 typedef struct {
-    uint16_t fid;
+    uint16_t credential_fid;
+    uint16_t rp_fid;
     uint8_t rp_hash[32];
     uint8_t credential_count;
     char rp_id[64];
@@ -62,6 +63,7 @@ static fk_status_t status_screen;
 static fk_key_item_t key_items[FK_VISIBLE_KEYS * 16];
 static size_t key_count, key_scroll, pin_length;
 static uint16_t selected_fid;
+static uint16_t selected_rp_fid;
 static char pin_input[FK_PIN_MAX + 1], new_pin[FK_PIN_MAX + 1];
 static uint8_t pending_old_pin_hash[16];
 static uint32_t status_started, last_touch_ms;
@@ -107,36 +109,50 @@ static void scan_resident_keys(void)
     key_count = 0;
 
     /*
-     * EF_RP records keep the relying-party ID and credential count in clear
-     * metadata. Reading these records avoids decrypting resident credentials
-     * (which requires a PIN-derived session key) just to draw the list.
+     * EF_CRED stores the RP hash in clear metadata. Match it with EF_RP,
+     * which stores the printable RP ID. This lists each credential separately
+     * without trying to decrypt credential data before the user enters a PIN.
      */
     for (uint16_t i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
-        file_t *rp_file = search_dynamic_file((uint16_t)(EF_RP + i));
-        if (!file_has_data(rp_file) || file_get_size(rp_file) < 33) {
+        file_t *credential_file = search_dynamic_file((uint16_t)(EF_CRED + i));
+        if (!file_has_data(credential_file) || file_get_size(credential_file) < 32) {
             continue;
         }
 
-        uint8_t *data = file_get_data(rp_file);
-        uint16_t size = file_get_size(rp_file);
-        uint8_t count = data[0];
-        size_t rp_len = size - 33;
-        if (count == 0 || rp_len == 0) {
-            continue;
-        }
-
-        if (key_count < sizeof(key_items) / sizeof(key_items[0])) {
-            fk_key_item_t *item = &key_items[key_count++];
-            memset(item, 0, sizeof(*item));
-            item->fid = rp_file->fid;
-            memcpy(item->rp_hash, data + 1, sizeof(item->rp_hash));
-            item->credential_count = count;
-            if (rp_len >= sizeof(item->rp_id)) {
-                rp_len = sizeof(item->rp_id) - 1;
+        const uint8_t *rp_hash = file_get_data(credential_file);
+        file_t *rp_file = NULL;
+        for (uint16_t j = 0; j < MAX_RESIDENT_CREDENTIALS; ++j) {
+            file_t *candidate = search_dynamic_file((uint16_t)(EF_RP + j));
+            if (!file_has_data(candidate) || file_get_size(candidate) < 33) {
+                continue;
             }
-            memcpy(item->rp_id, data + 33, rp_len);
-            item->rp_id[rp_len] = '\\0';
+            if (memcmp(file_get_data(candidate) + 1, rp_hash, 32) == 0) {
+                rp_file = candidate;
+                break;
+            }
         }
+
+        if (!rp_file || key_count >= sizeof(key_items) / sizeof(key_items[0])) {
+            continue;
+        }
+
+        const uint8_t *rp_data = file_get_data(rp_file);
+        size_t rp_len = file_get_size(rp_file) - 33;
+        if (rp_len == 0) {
+            continue;
+        }
+
+        fk_key_item_t *item = &key_items[key_count++];
+        memset(item, 0, sizeof(*item));
+        item->credential_fid = credential_file->fid;
+        item->rp_fid = rp_file->fid;
+        item->credential_count = rp_data[0];
+        memcpy(item->rp_hash, rp_hash, sizeof(item->rp_hash));
+        if (rp_len >= sizeof(item->rp_id)) {
+            rp_len = sizeof(item->rp_id) - 1;
+        }
+        memcpy(item->rp_id, rp_data + 33, rp_len);
+        item->rp_id[rp_len] = '\\0';
     }
 
     if (key_scroll >= key_count) {
@@ -448,37 +464,41 @@ static int commit_pin_change(const char *pin)
     return result;
 }
 
-static int delete_resident_credentials_for_rp(uint16_t rp_fid)
+static int delete_resident_credential(uint16_t credential_fid, uint16_t rp_fid)
 {
-    file_t *rp_file = search_dynamic_file(rp_fid);
-    if (!file_has_data(rp_file) || file_get_size(rp_file) < 33) {
+    file_t *credential_file = search_dynamic_file(credential_fid);
+    if (!file_has_data(credential_file)) {
         return PICOKEY_ERR_FILE_NOT_FOUND;
     }
+    if (delete_file(credential_file) != PICOKEY_OK) {
+        return PICOKEY_EXEC_ERROR;
+    }
 
-    uint8_t rp_hash[32];
-    memcpy(rp_hash, file_get_data(rp_file) + 1, sizeof(rp_hash));
-    int result = PICOKEY_OK;
-
-    for (int i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
-        file_t *credential_file = search_dynamic_file((uint16_t)(EF_CRED + i));
-        if (!file_has_data(credential_file) || file_get_size(credential_file) < 32) {
-            continue;
-        }
-        if (memcmp(file_get_data(credential_file), rp_hash, sizeof(rp_hash)) == 0) {
-            if (delete_file(credential_file) != PICOKEY_OK) {
-                result = PICOKEY_EXEC_ERROR;
+    file_t *rp_file = search_dynamic_file(rp_fid);
+    if (file_has_data(rp_file) && file_get_size(rp_file) >= 33) {
+        uint16_t size = file_get_size(rp_file);
+        const uint8_t *old_data = file_get_data(rp_file);
+        if (old_data[0] <= 1) {
+            if (delete_file(rp_file) != PICOKEY_OK) {
+                return PICOKEY_EXEC_ERROR;
+            }
+        } else {
+            uint8_t *new_data = calloc(1, size);
+            if (!new_data) {
+                return PICOKEY_ERR_NO_MEMORY;
+            }
+            memcpy(new_data, old_data, size);
+            new_data[0]--;
+            int result = file_put_data(rp_file, new_data, size);
+            free(new_data);
+            if (result != PICOKEY_OK) {
+                return result;
             }
         }
     }
 
-    rp_file = search_dynamic_file(rp_fid);
-    if (file_has_data(rp_file) && delete_file(rp_file) != PICOKEY_OK) {
-        result = PICOKEY_EXEC_ERROR;
-    }
-
-    mbedtls_platform_zeroize(rp_hash, sizeof(rp_hash));
     low_flash_available();
-    return result;
+    return PICOKEY_OK;
 }
 
 static int delete_all_resident_credentials(void)
@@ -538,7 +558,7 @@ static void finish_pin_action(void)
     }
 
     if (pin_action == FK_PIN_ACTION_DELETE) {
-        result = delete_resident_credentials_for_rp(selected_fid);
+        result = delete_resident_credential(selected_fid, selected_rp_fid);
     } else {
         result = delete_all_resident_credentials();
     }
@@ -675,7 +695,8 @@ static void handle_touch(int x, int y)
             size_t index = key_scroll + (size_t)row;
             scan_resident_keys();
             if (index < key_count) {
-                selected_fid = key_items[index].fid;
+                selected_fid = key_items[index].credential_fid;
+                selected_rp_fid = key_items[index].rp_fid;
                 view = FK_VIEW_DELETE_CONFIRM;
                 char title[40];
                 strlcpy(title, key_items[index].rp_id, sizeof(title));
