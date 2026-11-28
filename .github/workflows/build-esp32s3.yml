@@ -1,0 +1,48 @@
+name: "Build ESP32-S3"
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ESP32-S3 firmware
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install ESP-IDF v5.5
+        shell: bash
+        run: |
+          mkdir -p "$HOME/esp"
+          git clone --recursive --depth=1 --branch v5.5 \
+            https://github.com/espressif/esp-idf.git "$HOME/esp/esp-idf"
+          cd "$HOME/esp/esp-idf"
+          ./install.sh esp32s3
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          source "$HOME/esp/esp-idf/export.sh"
+          idf.py set-target esp32s3
+          idf.py all
+          cd build
+          esptool.py --chip ESP32-S3 merge_bin -o pico_fido_esp32.bin @flash_args
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: pico-fido2-esp32s3
+          path: build/pico_fido_esp32.bin
+          if-no-files-found: error
+          retention-days: 14
