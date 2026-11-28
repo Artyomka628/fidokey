@@ -940,11 +940,11 @@ static fk_request_kind_t classify_current_request(void)
             if (!get_client_pin_subcommand(&subcommand)) return FK_REQUEST_IGNORED;
 
             switch (subcommand) {
-                case 0x02: return FK_REQUEST_PIN_PROMPT;
-                case 0x03: return FK_REQUEST_PIN_CHANGE;
-                case 0x04: return FK_REQUEST_PIN_CHANGE;
-                case 0x05: return FK_REQUEST_PIN_TOKEN;
-                case 0x09: return FK_REQUEST_PIN_TOKEN;
+                case 0x02: return FK_REQUEST_IGNORED;     /* getKeyAgreement */
+                case 0x03: return FK_REQUEST_PIN_TOKEN;  /* getPINToken */
+                case 0x04: return FK_REQUEST_PIN_CHANGE; /* setPIN */
+                case 0x05: return FK_REQUEST_PIN_CHANGE; /* changePIN */
+                case 0x09: return FK_REQUEST_PIN_TOKEN;  /* token with permissions */
                 default: return FK_REQUEST_IGNORED;
             }
         }
