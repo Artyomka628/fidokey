@@ -60,6 +60,14 @@ typedef enum {
     FK_STATUS_ERROR, FK_STATUS_BLOCKED
 } fk_status_t;
 
+typedef enum {
+    FK_REQUEST_IGNORED,
+    FK_REQUEST_PIN_PROMPT,
+    FK_REQUEST_PIN_TOKEN,
+    FK_REQUEST_PIN_CHANGE,
+    FK_REQUEST_USER_OPERATION
+} fk_request_kind_t;
+
 static fk_view_t view = FK_VIEW_KEYS;
 static fk_view_t return_view = FK_VIEW_KEYS;
 static fk_pin_action_t pin_action;
@@ -77,6 +85,8 @@ static int touch_start_x, touch_start_y, touch_last_x, touch_last_y;
 static uint8_t previous_pin_mismatches;
 static bool startup_display_ready;
 static bool pending_old_pin_legacy;
+static fk_request_kind_t active_request_kind = FK_REQUEST_IGNORED;
+static uint32_t active_request_fingerprint;
 
 static size_t utf8_chars(const char *text)
 {
@@ -278,6 +288,7 @@ static void draw_triangle_icon(int cx, int top, int height)
 }
 
 
+
 static void draw_status(void)
 {
     uint16_t background = FK_COLOR_CYAN;
@@ -289,12 +300,12 @@ static void draw_status(void)
     switch (status_screen) {
         case FK_STATUS_CONFIRM:
             background = FK_COLOR_PURPLE;
-            first = "Подтвердите действие";
-            second = "на устройстве";
+            first = "Подтвердите,";
+            second = "что вы здесь";
             break;
         case FK_STATUS_ENTER_PIN:
             background = FK_COLOR_BLUE;
-            first = "Введите PIN-код";
+            first = "Введите пин-код";
             break;
         case FK_STATUS_PROCESSING:
             background = FK_COLOR_CYAN;
@@ -306,10 +317,11 @@ static void draw_status(void)
             break;
         case FK_STATUS_WRONG_PIN:
             background = FK_COLOR_ORANGE;
-            first = "Неверный PIN";
+            first = "Неверный";
+            second = "пин-код";
             snprintf(attempts, sizeof(attempts), "Осталось: %u",
                      file_has_data(ef_pin) ? file_get_data(ef_pin)[0] : 0);
-            second = attempts;
+            third = attempts;
             break;
         case FK_STATUS_CANCELLED:
             background = FK_COLOR_ORANGE;
@@ -322,8 +334,9 @@ static void draw_status(void)
             break;
         case FK_STATUS_BLOCKED:
             background = FK_COLOR_RED;
-            first = "Ключ заблокирован";
-            second = "Перезагрузите устройство";
+            first = "Превышено";
+            second = "количество";
+            third = "попыток";
             break;
     }
 
@@ -786,52 +799,273 @@ static void handle_vertical_swipe(int start_y, int end_y)
 }
 
 
+
+static bool cbor_read_head(const uint8_t *data, size_t length, size_t *offset,
+                           uint8_t *major_type, uint64_t *value)
+{
+    if (*offset >= length) return false;
+
+    const uint8_t initial = data[(*offset)++];
+    const uint8_t additional = initial & 0x1F;
+    *major_type = initial >> 5;
+
+    if (additional < 24) {
+        *value = additional;
+        return true;
+    }
+
+    size_t bytes = 0;
+    if (additional == 24) bytes = 1;
+    else if (additional == 25) bytes = 2;
+    else if (additional == 26) bytes = 4;
+    else if (additional == 27) bytes = 8;
+    else return false;
+
+    if (bytes > length - *offset) return false;
+
+    uint64_t result = 0;
+    for (size_t i = 0; i < bytes; ++i) {
+        result = (result << 8) | data[(*offset)++];
+    }
+    *value = result;
+    return true;
+}
+
+static bool cbor_skip_value(const uint8_t *data, size_t length, size_t *offset, unsigned depth)
+{
+    if (depth > 8) return false;
+
+    uint8_t major = 0;
+    uint64_t value = 0;
+    if (!cbor_read_head(data, length, offset, &major, &value)) return false;
+
+    if (major == 0 || major == 1 || major == 7) return true;
+
+    if (major == 2 || major == 3) {
+        if (value > length - *offset) return false;
+        *offset += (size_t)value;
+        return true;
+    }
+
+    if (major == 4) {
+        if (value > length) return false;
+        for (uint64_t i = 0; i < value; ++i) {
+            if (!cbor_skip_value(data, length, offset, depth + 1)) return false;
+        }
+        return true;
+    }
+
+    if (major == 5) {
+        if (value > length / 2) return false;
+        for (uint64_t i = 0; i < value * 2; ++i) {
+            if (!cbor_skip_value(data, length, offset, depth + 1)) return false;
+        }
+        return true;
+    }
+
+    if (major == 6) {
+        return cbor_skip_value(data, length, offset, depth + 1);
+    }
+
+    return false;
+}
+
+static bool get_client_pin_subcommand(uint64_t *subcommand)
+{
+    if (cbor_data == NULL || cbor_len < 2 || cbor_data[0] != CTAP_CLIENT_PIN) {
+        return false;
+    }
+
+    const uint8_t *payload = cbor_data + 1;
+    const size_t payload_length = cbor_len - 1;
+    size_t offset = 0;
+    uint8_t major = 0;
+    uint64_t pairs = 0;
+
+    if (!cbor_read_head(payload, payload_length, &offset, &major, &pairs) || major != 5) {
+        return false;
+    }
+
+    if (pairs > payload_length) return false;
+
+    for (uint64_t i = 0; i < pairs; ++i) {
+        uint8_t key_major = 0;
+        uint64_t key = 0;
+        if (!cbor_read_head(payload, payload_length, &offset, &key_major, &key) ||
+            key_major != 0) {
+            return false;
+        }
+
+        if (key == 0x02) {
+            uint8_t value_major = 0;
+            uint64_t value = 0;
+            if (!cbor_read_head(payload, payload_length, &offset, &value_major, &value) ||
+                value_major != 0) {
+                return false;
+            }
+            *subcommand = value;
+            return true;
+        }
+
+        if (!cbor_skip_value(payload, payload_length, &offset, 0)) return false;
+    }
+
+    return false;
+}
+
+static uint32_t current_request_fingerprint(void)
+{
+    if (cbor_cmd != CTAPHID_CBOR || cbor_data == NULL || cbor_len == 0) return 0;
+
+    uint32_t hash = 2166136261u;
+    hash = (hash ^ cbor_cmd) * 16777619u;
+    hash = (hash ^ (uint32_t)cbor_len) * 16777619u;
+
+    const size_t bytes = cbor_len < 32 ? cbor_len : 32;
+    for (size_t i = 0; i < bytes; ++i) {
+        hash = (hash ^ cbor_data[i]) * 16777619u;
+    }
+    return hash;
+}
+
+static fk_request_kind_t classify_current_request(void)
+{
+    if (cbor_cmd != CTAPHID_CBOR || cbor_data == NULL || cbor_len == 0) {
+        return FK_REQUEST_IGNORED;
+    }
+
+    switch (cbor_data[0]) {
+        case CTAP_CLIENT_PIN: {
+            uint64_t subcommand = 0;
+            if (!get_client_pin_subcommand(&subcommand)) return FK_REQUEST_IGNORED;
+
+            switch (subcommand) {
+                case 0x02: return FK_REQUEST_PIN_PROMPT;
+                case 0x03: return FK_REQUEST_PIN_CHANGE;
+                case 0x04: return FK_REQUEST_PIN_CHANGE;
+                case 0x05: return FK_REQUEST_PIN_TOKEN;
+                case 0x09: return FK_REQUEST_PIN_TOKEN;
+                default: return FK_REQUEST_IGNORED;
+            }
+        }
+
+        case CTAP_MAKE_CREDENTIAL:
+        case CTAP_GET_ASSERTION:
+        case CTAP_RESET:
+        case CTAP_CREDENTIAL_MGMT:
+            return FK_REQUEST_USER_OPERATION;
+
+        default:
+            return FK_REQUEST_IGNORED;
+    }
+}
+
+static void show_live_status(fk_status_t status)
+{
+    if (view == FK_VIEW_PIN || view == FK_VIEW_DELETE_CONFIRM ||
+        view == FK_VIEW_RESET_CONFIRM) {
+        return;
+    }
+
+    if (view != FK_VIEW_STATUS || status_screen != status) {
+        if (view != FK_VIEW_STATUS) return_view = view;
+        status_screen = status;
+        status_started = board_millis();
+        status_dirty = true;
+        view = FK_VIEW_STATUS;
+    }
+}
+
+static void finish_ctap_request(void)
+{
+    const fk_request_kind_t completed_kind = active_request_kind;
+    active_request_kind = FK_REQUEST_IGNORED;
+    active_request_fingerprint = 0;
+
+    if (cancel_button || ctap_resp == NULL ||
+        ctap_resp->init.data[1] == CTAP2_ERR_KEEPALIVE_CANCEL ||
+        ctap_resp->init.data[1] == CTAP2_ERR_OPERATION_DENIED) {
+        cancel_button = false;
+        if (completed_kind == FK_REQUEST_USER_OPERATION ||
+            completed_kind == FK_REQUEST_PIN_CHANGE ||
+            completed_kind == FK_REQUEST_PIN_TOKEN) {
+            show_status(FK_STATUS_CANCELLED);
+        }
+        return;
+    }
+
+    const uint8_t result = ctap_resp->init.data[1];
+
+    if (needs_power_cycle || result == CTAP2_ERR_PIN_BLOCKED ||
+        result == CTAP2_ERR_PIN_AUTH_BLOCKED) {
+        if (completed_kind == FK_REQUEST_PIN_TOKEN ||
+            completed_kind == FK_REQUEST_PIN_CHANGE) {
+            show_status(FK_STATUS_BLOCKED);
+        }
+        return;
+    }
+
+    if (completed_kind == FK_REQUEST_PIN_TOKEN) {
+        if (result == CTAP2_ERR_PIN_INVALID) {
+            previous_pin_mismatches = new_pin_mismatches;
+            show_status(FK_STATUS_WRONG_PIN);
+        } else if (result != CTAP2_OK) {
+            show_status(FK_STATUS_ERROR);
+        }
+        return;
+    }
+
+    if (completed_kind != FK_REQUEST_PIN_CHANGE &&
+        completed_kind != FK_REQUEST_USER_OPERATION) {
+        return;
+    }
+
+    if (result == CTAP2_ERR_PIN_INVALID ||
+        new_pin_mismatches != previous_pin_mismatches) {
+        previous_pin_mismatches = new_pin_mismatches;
+        show_status(FK_STATUS_WRONG_PIN);
+    } else if (result == CTAP2_OK) {
+        show_status(FK_STATUS_SUCCESS);
+    } else {
+        show_status(FK_STATUS_ERROR);
+    }
+}
+
 static void poll_fido_status(void)
 {
     const bool busy = is_busy();
 
     if (busy) {
-        const fk_status_t next = is_req_button_pending() ? FK_STATUS_CONFIRM :
-            ((cbor_cmd == CTAPHID_CBOR && cbor_data && cbor_len > 0 &&
-              cbor_data[0] == CTAP_CLIENT_PIN) ? FK_STATUS_ENTER_PIN : FK_STATUS_PROCESSING);
+        const uint32_t fingerprint = current_request_fingerprint();
+        if (!previous_busy || fingerprint != active_request_fingerprint) {
+            active_request_fingerprint = fingerprint;
+            active_request_kind = classify_current_request();
+        }
 
-        if (view != FK_VIEW_PIN && view != FK_VIEW_DELETE_CONFIRM &&
-            view != FK_VIEW_RESET_CONFIRM) {
-            if (view != FK_VIEW_STATUS) {
-                return_view = view;
-            }
-            if (view != FK_VIEW_STATUS || status_screen != next) {
-                status_screen = next;
-                status_started = board_millis();
-                view = FK_VIEW_STATUS;
-                status_dirty = true;
+        if (is_req_button_pending()) {
+            show_live_status(FK_STATUS_CONFIRM);
+        } else {
+            switch (active_request_kind) {
+                case FK_REQUEST_PIN_PROMPT:
+                case FK_REQUEST_PIN_TOKEN:
+                    show_live_status(FK_STATUS_ENTER_PIN);
+                    break;
+                case FK_REQUEST_PIN_CHANGE:
+                case FK_REQUEST_USER_OPERATION:
+                    show_live_status(FK_STATUS_PROCESSING);
+                    break;
+                case FK_REQUEST_IGNORED:
+                    break;
             }
         }
+
         previous_busy = true;
         return;
     }
 
     if (previous_busy) {
         previous_busy = false;
-        if (cancel_button) {
-            cancel_button = false;
-            show_status(FK_STATUS_CANCELLED);
-        } else if (needs_power_cycle) {
-            show_status(FK_STATUS_BLOCKED);
-        } else {
-            const uint8_t result = ctap_resp ? ctap_resp->init.data[0] : 0;
-            if (new_pin_mismatches != previous_pin_mismatches ||
-                result == CTAP2_ERR_PIN_INVALID) {
-                previous_pin_mismatches = new_pin_mismatches;
-                show_status(FK_STATUS_WRONG_PIN);
-            } else if (result == CTAP2_OK) {
-                show_status(FK_STATUS_SUCCESS);
-            } else if (result != 0) {
-                show_status(FK_STATUS_ERROR);
-            } else {
-                show_status(FK_STATUS_SUCCESS);
-            }
-        }
+        finish_ctap_request();
     }
 
     if (view == FK_VIEW_STATUS &&
@@ -843,7 +1077,6 @@ static void poll_fido_status(void)
         render_current_view();
     }
 }
-
 
 static void fidokey_ui_task(void *arg)
 {
@@ -887,7 +1120,7 @@ static void fidokey_ui_task(void *arg)
             draw_status();
         }
 
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
