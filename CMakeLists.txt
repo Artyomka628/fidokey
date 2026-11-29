@@ -87,6 +87,20 @@ list(APPEND PICO_KEYS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/fido2/fidokey_hid.c
 )
 
+# The SDK adds its original HID file to the interface target during import.
+# Remove that already-attached source as well, otherwise RP builds link both
+# the SDK implementation and this instrumented replacement.
+if(TARGET pico_keys_sdk)
+    get_target_property(PICO_KEYS_SDK_INTERFACE_SOURCES
+        pico_keys_sdk INTERFACE_SOURCES)
+    if(PICO_KEYS_SDK_INTERFACE_SOURCES)
+        list(FILTER PICO_KEYS_SDK_INTERFACE_SOURCES
+            EXCLUDE REGEX "/src/usb/hid/hid\\.c$")
+        set_property(TARGET pico_keys_sdk PROPERTY INTERFACE_SOURCES
+            "${PICO_KEYS_SDK_INTERFACE_SOURCES}")
+    endif()
+endif()
+
 if(NOT ESP_PLATFORM)
     set(SOURCES ${PICO_KEYS_SOURCES})
 endif()
