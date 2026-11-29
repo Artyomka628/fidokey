@@ -2,7 +2,6 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
-#include "freertos/portmacro.h"
 
 #define FK_PRESENCE_CONFIRMED_BIT (1U << 0)
 #define FK_PRESENCE_CANCELLED_BIT (1U << 1)

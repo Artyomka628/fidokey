@@ -1137,8 +1137,9 @@ bool fidokey_ctap_cancel_requested(void)
 
 static void show_live_status(fk_status_t status)
 {
-    if (view == FK_VIEW_PIN || view == FK_VIEW_DELETE_CONFIRM ||
-        view == FK_VIEW_RESET_CONFIRM) {
+    if (status != FK_STATUS_CONFIRM &&
+        (view == FK_VIEW_PIN || view == FK_VIEW_DELETE_CONFIRM ||
+         view == FK_VIEW_RESET_CONFIRM)) {
         return;
     }
 
@@ -1268,8 +1269,6 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
             show_live_status(FK_STATUS_ENTER_PIN);
         } else if (result == CTAP2_ERR_PIN_INVALID) {
             show_wrong_pin_notice();
-        } else if (result == CTAP2_ERR_PIN_AUTH_INVALID) {
-            defer_terminal_status(FK_STATUS_ERROR);
         } else if (result == CTAP2_OK) {
             defer_terminal_status(FK_STATUS_SUCCESS);
         } else if (result == CTAP2_ERR_OPERATION_PENDING ||
