@@ -32,7 +32,7 @@ extern int resetPersistentPinUvAuthToken(void);
 #define FK_VISIBLE_KEYS 10
 #define FK_PIN_MAX 63
 #define FK_STATUS_MS 2600
-#define FK_WORKFLOW_SETTLE_MS 2500
+#define FK_WORKFLOW_SETTLE_MS 15000
 #define FK_WRONG_PIN_NOTICE_MS 1400
 #define FK_LIST_TOP 40
 #define FK_LIST_ROW_HEIGHT 16
