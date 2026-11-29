@@ -60,7 +60,7 @@ void fidokey_presence_cancel(void)
     }
 }
 
-bool fidokey_check_user_presence(void)
+bool __wrap_check_user_presence(void)
 {
     if (presence_events == NULL) {
         return false;

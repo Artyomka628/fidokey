@@ -160,6 +160,8 @@ endif()
 
 SET_VERSION(ver_major ver_minor "${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/version.h" 1)
 if(ESP_PLATFORM)
+    # Route FIDO2 user-presence checks through the touchscreen implementation.
+    add_link_options("-Wl,--wrap=check_user_presence")
     project(pico_fido2)
 endif()
 set(INCLUDES ${INCLUDES}
