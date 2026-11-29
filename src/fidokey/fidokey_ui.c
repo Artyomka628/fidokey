@@ -570,8 +570,12 @@ static int commit_pin_change(const char *pin)
     uint8_t min_pin = 4;
     file_t *min_pin_file = search_by_fid(EF_MINPINLEN, NULL, SPECIFY_EF);
     if (file_has_data(min_pin_file) && file_get_size(min_pin_file) > 0) {
-        min_pin = file_get_data(min_pin_file)[0];
+        const uint8_t configured_min_pin = file_get_data(min_pin_file)[0];
+        if (configured_min_pin > min_pin) {
+            min_pin = configured_min_pin;
+        }
     }
+    if (min_pin < 4) min_pin = 4;
     if (pin_len < min_pin) return -1;
 
     uint8_t digest[32] = {0}, record[35] = {0};
