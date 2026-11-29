@@ -1353,9 +1353,15 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
             workflow_active = true;
             pin_challenge_active = true;
             terminal_status_pending = false;
-            wrong_pin_notice_pending = false;
             workflow_last_activity = board_millis();
-            show_live_status(FK_STATUS_ENTER_PIN);
+            /*
+             * Windows may retry GetAssertion immediately after a rejected PIN.
+             * Keep the wrong-PIN notice visible for its full display interval;
+             * poll_fido_status() will return to ENTER_PIN when it expires.
+             */
+            if (!wrong_pin_notice_pending) {
+                show_live_status(FK_STATUS_ENTER_PIN);
+            }
         } else if (result == CTAP2_ERR_PIN_INVALID) {
             pin_challenge_active = true;
             show_wrong_pin_notice();
