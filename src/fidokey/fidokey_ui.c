@@ -1117,24 +1117,33 @@ void fidokey_ctap_request_finished(uint8_t command,
 /* Called directly by the USB HID parser when CTAPHID_CANCEL is received. */
 void fidokey_ctaphid_cancel_received(void)
 {
+    bool active_request = false;
+
     portENTER_CRITICAL(&fk_ctap_event_mux);
 
-    const uint8_t command = ctap_request_in_progress ?
-                             current_ctap_command : 0;
-    const uint8_t subcommand = ctap_request_in_progress ?
-                               current_ctap_subcommand : 0xFF;
-    const uint8_t permissions = ctap_request_in_progress ?
-                                current_ctap_permissions : 0;
-
-    /* Snapshot the active request and enqueue CANCEL atomically. */
-    host_cancel_requested = true;
-    fk_ctap_event_push_locked(FK_CTAP_EVENT_CANCEL, command,
-                              subcommand, permissions, 0);
+    /*
+     * CTAPHID_CANCEL may arrive just after the worker has completed the CBOR
+     * request but before the host has finished its transport cleanup. Such a
+     * late CANCEL must not be interpreted as cancellation of the next UI
+     * authentication workflow.
+     */
+    if (ctap_request_in_progress) {
+        active_request = true;
+        host_cancel_requested = true;
+        fk_ctap_event_push_locked(FK_CTAP_EVENT_CANCEL,
+                                  current_ctap_command,
+                                  current_ctap_subcommand,
+                                  current_ctap_permissions, 0);
+    }
 
     portEXIT_CRITICAL(&fk_ctap_event_mux);
 
-    /* Wake a worker that is currently waiting for touch confirmation. */
-    fidokey_presence_cancel();
+    if (active_request) {
+        /* Wake a worker that is currently waiting for touch confirmation. */
+        fidokey_presence_cancel();
+    } else {
+        printf("FidoKey: ignoring CTAPHID_CANCEL without active CTAP request\\n");
+    }
 }
 
 bool fidokey_ctap_cancel_requested(void)
