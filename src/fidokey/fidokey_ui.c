@@ -1498,16 +1498,13 @@ static void process_ctap_event(const fk_ctap_event_t *event)
             }
         } else if (fk_is_reset_operation(event->command)) {
             begin_authentication_workflow();
-        } else if (key_agreement) {
+        } else if (key_agreement && workflow_active &&
+                   pin_challenge_active) {
             /*
-             * Windows may start the PIN exchange directly after GetInfo when
-             * alwaysUv is advertised. Do not require a preceding MC/GA request:
-             * getKeyAgreement is itself the start of the PIN prompt workflow.
+             * A standalone getKeyAgreement can be part of Windows key
+             * management. Only keep showing the PIN prompt when an earlier
+             * MC/GA request explicitly established the PIN challenge.
              */
-            if (!workflow_active) {
-                begin_authentication_workflow();
-            }
-            pin_challenge_active = true;
             terminal_status_pending = false;
             workflow_last_activity = board_millis();
             if (!wrong_pin_notice_pending) {
