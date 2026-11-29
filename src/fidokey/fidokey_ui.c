@@ -21,9 +21,6 @@ extern void init_fido(void);
 extern file_t *ef_pin;
 extern uint8_t new_pin_mismatches;
 extern bool needs_power_cycle;
-extern uint8_t cbor_cmd;
-extern const uint8_t *cbor_data;
-extern size_t cbor_len;
 /* Shared with the USB task; force fresh reads across ESP32 cores. */
 
 extern int load_keydev(uint8_t key[32]);
@@ -1000,15 +997,6 @@ static void fk_ctap_event_push_locked(uint8_t type, uint8_t command,
         .status = status
     };
     fk_ctap_event_head = next;
-}
-
-static void fk_ctap_event_push(uint8_t type, uint8_t command,
-                               uint8_t subcommand, uint8_t permissions,
-                               uint8_t status)
-{
-    portENTER_CRITICAL(&fk_ctap_event_mux);
-    fk_ctap_event_push_locked(type, command, subcommand, permissions, status);
-    portEXIT_CRITICAL(&fk_ctap_event_mux);
 }
 
 static bool fk_ctap_event_pop(fk_ctap_event_t *event)
