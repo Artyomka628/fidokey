@@ -33,6 +33,32 @@ static portMUX_TYPE mutex = portMUX_INITIALIZER_UNLOCKED;
 
 extern void init_fido();
 
+extern void fidokey_ctap_request_started(uint8_t command,
+                                         const uint8_t *data, size_t length);
+extern void fidokey_ctap_request_finished(uint8_t command,
+                                          const uint8_t *data, size_t length,
+                                          uint8_t status);
+
+__attribute__((weak)) void fidokey_ctap_request_started(uint8_t command,
+                                                         const uint8_t *data,
+                                                         size_t length)
+{
+    (void)command;
+    (void)data;
+    (void)length;
+}
+
+__attribute__((weak)) void fidokey_ctap_request_finished(uint8_t command,
+                                                          const uint8_t *data,
+                                                          size_t length,
+                                                          uint8_t status)
+{
+    (void)command;
+    (void)data;
+    (void)length;
+    (void)status;
+}
+
 __attribute__((weak)) void fidokey_ctaphid_cancel_received(void)
 {
 }
@@ -46,6 +72,9 @@ __attribute__((weak)) bool fidokey_presence_is_pending(void)
 bool is_nk = false;
 uint8_t (*get_version_major)() = NULL;
 uint8_t (*get_version_minor)() = NULL;
+
+static bool fidokey_ctap_request_pending;
+static uint8_t fidokey_ctap_request_command;
 
 static usb_buffer_t *hid_rx = NULL, *hid_tx = NULL;
 
@@ -539,15 +568,36 @@ int driver_process_usb_packet_hid(uint16_t read) {
                  (msg_packet.len == 0 || (msg_packet.len == msg_packet.current_len && msg_packet.len > 0))) {
             thread_type = 2;
             select_app(fido_aid + 1, fido_aid[0]);
-            if (msg_packet.current_len == msg_packet.len && msg_packet.len > 0) {
-                apdu_sent = cbor_process(last_cmd, msg_packet.data, msg_packet.len);
+
+            const uint8_t *request_data =
+                (msg_packet.current_len == msg_packet.len && msg_packet.len > 0) ?
+                msg_packet.data : ctap_req->init.data;
+            const size_t request_length =
+                (msg_packet.current_len == msg_packet.len && msg_packet.len > 0) ?
+                msg_packet.len : MSG_LEN(ctap_req);
+
+            /*
+             * Notify the FidoKey UI about complete CTAP CBOR requests.
+             * Vendor CBOR commands are intentionally excluded.
+             */
+            if (last_cmd == CTAPHID_CBOR && request_length > 0) {
+                fidokey_ctap_request_command = request_data[0];
+                fidokey_ctap_request_pending = true;
+                fidokey_ctap_request_started(request_data[0],
+                                             request_data + 1,
+                                             request_length - 1);
             }
-            else {
-                apdu_sent = cbor_process(last_cmd, ctap_req->init.data, MSG_LEN(ctap_req));
-            }
+
+            apdu_sent = cbor_process(last_cmd, request_data, request_length);
             msg_packet.len = msg_packet.current_len = 0;
             last_packet_time = 0;
             if (apdu_sent < 0) {
+                if (fidokey_ctap_request_pending) {
+                    fidokey_ctap_request_finished(
+                        fidokey_ctap_request_command, NULL, 0,
+                        (uint8_t)(-apdu_sent));
+                    fidokey_ctap_request_pending = false;
+                }
                 return ctap_error((uint8_t)(-apdu_sent));
             }
             send_keepalive();
@@ -588,6 +638,28 @@ void send_keepalive() {
 }
 
 void driver_exec_finished_hid(uint16_t size_next) {
+    if (thread_type == 2 && fidokey_ctap_request_pending) {
+        /*
+         * CTAPHID CBOR prepends a zero transport status byte. CTAP2 command
+         * errors are returned as the first byte of the CBOR payload (0x00-0x3F);
+         * successful command responses begin with a CBOR map or are empty.
+         */
+        uint8_t ctap_status = CTAP2_OK;
+        if (size_next > 1) {
+            const uint8_t response_status = ctap_resp->init.data[1];
+            if (response_status < 0x40) {
+                ctap_status = response_status;
+            }
+        }
+
+        fidokey_ctap_request_finished(
+            fidokey_ctap_request_command,
+            size_next > 1 ? ctap_resp->init.data + 1 : NULL,
+            size_next > 1 ? size_next - 1 : 0,
+            ctap_status);
+        fidokey_ctap_request_pending = false;
+    }
+
     if (size_next > 0) {
         if (thread_type == 2 && apdu.sw != 0) {
             ctap_error(apdu.sw & 0xff);
