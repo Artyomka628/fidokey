@@ -1507,16 +1507,21 @@ static void process_ctap_event(const fk_ctap_event_t *event)
             /*
              * Windows PIN setup/change requests follow the same ClientPIN
              * key-agreement exchange, but their final result is not a login.
+             * They own a separate workflow and must not replace an active
+             * WebAuthn authentication.
              */
             if (!workflow_active) {
                 begin_authentication_workflow();
                 pin_management_workflow = true;
             }
-            pin_challenge_active = true;
-            terminal_status_pending = false;
-            workflow_last_activity = board_millis();
-            if (!wrong_pin_notice_pending) {
-                show_live_status(FK_STATUS_ENTER_PIN);
+
+            if (pin_management_workflow) {
+                pin_challenge_active = true;
+                terminal_status_pending = false;
+                workflow_last_activity = board_millis();
+                if (!wrong_pin_notice_pending) {
+                    show_live_status(FK_STATUS_ENTER_PIN);
+                }
             }
         } else if (pin_token_request) {
             /*
