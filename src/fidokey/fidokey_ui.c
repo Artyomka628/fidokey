@@ -1355,11 +1355,11 @@ static void process_ctap_event(const fk_ctap_event_t *event)
         if (user_operation) {
             begin_authentication_workflow();
         } else if (key_agreement && workflow_active &&
-                   (pin_challenge_active || terminal_status_pending)) {
+                   pin_challenge_active) {
             /*
-             * getKeyAgreement is relevant only when it follows an MC/GA
-             * request already waiting for PIN. It is not itself a PIN prompt
-             * and must not start an authentication workflow.
+             * getKeyAgreement is relevant only after MC/GA explicitly returned
+             * a PIN-required status. A pending success is not a PIN challenge:
+             * Windows may issue unrelated ClientPIN commands afterwards.
              */
             pin_challenge_active = true;
             terminal_status_pending = false;
