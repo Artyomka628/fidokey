@@ -1066,7 +1066,7 @@ static void finish_ctap_request(void)
     }
 
     const uint8_t result = ctap_resp->init.data[0];
-    printf("FidoKey: CTAP done cmd=%02X sub=%02X kind=%u resp=%02X status=%02X\\n",
+    printf("FidoKey: CTAP done cmd=%02X sub=%02X kind=%u resp=%02X status=%02X\n",
            active_ctap_command, active_client_pin_subcommand,
            (unsigned)completed_kind, ctap_resp->init.cmd, result);
 
@@ -1153,7 +1153,7 @@ static void poll_fido_status(void)
     const uint32_t now = board_millis();
 
     if (ctap_cancel_received() && !cancel_latched) {
-        printf("FidoKey: CTAPHID_CANCEL received\\n");
+        printf("FidoKey: CTAPHID_CANCEL received\n");
         cancel_latched = true;
         workflow_active = false;
         terminal_status_pending = false;
