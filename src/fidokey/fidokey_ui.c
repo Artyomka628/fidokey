@@ -106,6 +106,8 @@ static uint32_t presence_last_redraw;
 static bool pending_old_pin_legacy;
 static bool workflow_active;
 static bool pin_challenge_active;
+static bool pin_token_ready;
+static bool pin_management_workflow;
 static bool cancel_latched;
 static bool terminal_status_pending;
 static fk_status_t pending_terminal_status;
@@ -1115,24 +1117,33 @@ void fidokey_ctap_request_finished(uint8_t command,
 /* Called directly by the USB HID parser when CTAPHID_CANCEL is received. */
 void fidokey_ctaphid_cancel_received(void)
 {
+    bool active_request = false;
+
     portENTER_CRITICAL(&fk_ctap_event_mux);
 
-    const uint8_t command = ctap_request_in_progress ?
-                             current_ctap_command : 0;
-    const uint8_t subcommand = ctap_request_in_progress ?
-                               current_ctap_subcommand : 0xFF;
-    const uint8_t permissions = ctap_request_in_progress ?
-                                current_ctap_permissions : 0;
-
-    /* Snapshot the active request and enqueue CANCEL atomically. */
-    host_cancel_requested = true;
-    fk_ctap_event_push_locked(FK_CTAP_EVENT_CANCEL, command,
-                              subcommand, permissions, 0);
+    /*
+     * CTAPHID_CANCEL may arrive just after the worker has completed the CBOR
+     * request but before the host has finished its transport cleanup. Such a
+     * late CANCEL must not be interpreted as cancellation of the next UI
+     * authentication workflow.
+     */
+    if (ctap_request_in_progress) {
+        active_request = true;
+        host_cancel_requested = true;
+        fk_ctap_event_push_locked(FK_CTAP_EVENT_CANCEL,
+                                  current_ctap_command,
+                                  current_ctap_subcommand,
+                                  current_ctap_permissions, 0);
+    }
 
     portEXIT_CRITICAL(&fk_ctap_event_mux);
 
-    /* Wake a worker that is currently waiting for touch confirmation. */
-    fidokey_presence_cancel();
+    if (active_request) {
+        /* Wake a worker that is currently waiting for touch confirmation. */
+        fidokey_presence_cancel();
+    } else {
+        printf("FidoKey: ignoring CTAPHID_CANCEL without active CTAP request\n");
+    }
 }
 
 bool fidokey_ctap_cancel_requested(void)
@@ -1169,6 +1180,7 @@ static void defer_terminal_status(fk_status_t status)
     workflow_active = true;
     terminal_status_pending = true;
     pending_terminal_status = status;
+    pin_token_ready = false;
     workflow_last_activity = board_millis();
     show_live_status(FK_STATUS_PROCESSING);
 }
@@ -1179,6 +1191,7 @@ static void show_wrong_pin_notice(void)
     workflow_active = true;
     terminal_status_pending = false;
     wrong_pin_notice_pending = true;
+    pin_token_ready = false;
     wrong_pin_notice_started = now;
     workflow_last_activity = now;
     show_live_status(FK_STATUS_WRONG_PIN);
@@ -1210,12 +1223,27 @@ static bool fk_is_authentication_pin_token(const fk_ctap_event_t *event)
         return true;
     }
 
-    /* CTAP 2.1 permissioned token: only MC/GA is an authentication flow. */
+    /*
+     * A CTAP 2.1 permissioned token belongs to authentication only when it
+     * explicitly grants MakeCredential or GetAssertion permission. Tokens
+     * limited to credential management must not affect the auth display.
+     */
     return event->subcommand == 0x09 &&
            (event->permissions & (CTAP_PERMISSION_MC | CTAP_PERMISSION_GA)) != 0;
 }
 
-static void begin_authentication_workflow(void)
+static bool fk_is_pin_token_request(const fk_ctap_event_t *event)
+{
+    return fk_is_authentication_pin_token(event);
+}
+
+static bool fk_is_pin_change_request(const fk_ctap_event_t *event)
+{
+    return event->command == CTAP_CLIENT_PIN &&
+           (event->subcommand == 0x03 || event->subcommand == 0x04);
+}
+
+static void begin_authentication_workflow(bool show_processing)
 {
     cancel_latched = false;
     presence_prompt_active = false;
@@ -1224,10 +1252,14 @@ static void begin_authentication_workflow(void)
     presence_confirmed = false;
     workflow_active = true;
     pin_challenge_active = false;
+    pin_token_ready = false;
+    pin_management_workflow = false;
     terminal_status_pending = false;
     wrong_pin_notice_pending = false;
     workflow_last_activity = board_millis();
-    show_live_status(FK_STATUS_PROCESSING);
+    if (show_processing) {
+        show_live_status(FK_STATUS_PROCESSING);
+    }
 }
 
 static void finish_authentication_request(const fk_ctap_event_t *event)
@@ -1241,11 +1273,34 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
         return;
     }
 
+    /* An empty GetAssertion lookup is a normal result, not a UI failure. */
+    if (event->command == CTAP_GET_ASSERTION &&
+        result == CTAP2_ERR_NO_CREDENTIALS &&
+        !pin_challenge_active &&
+        !pin_token_ready &&
+        !pin_management_workflow &&
+        !wrong_pin_notice_pending) {
+        workflow_active = false;
+        pin_challenge_active = false;
+        pin_token_ready = false;
+        pin_management_workflow = false;
+        terminal_status_pending = false;
+        workflow_last_activity = board_millis();
+        if (view == FK_VIEW_STATUS && status_screen == FK_STATUS_PROCESSING) {
+            view = return_view;
+            render_current_view();
+        }
+        printf("FidoKey: ignoring GetAssertion NO_CREDENTIALS UI transition\n");
+        return;
+    }
+
     if (result == CTAP2_ERR_KEEPALIVE_CANCEL ||
         result == CTAP2_ERR_USER_ACTION_TIMEOUT ||
         result == CTAP2_ERR_OPERATION_DENIED) {
         workflow_active = false;
         pin_challenge_active = false;
+        pin_token_ready = false;
+        pin_management_workflow = false;
         terminal_status_pending = false;
         wrong_pin_notice_pending = false;
         show_status(FK_STATUS_CANCELLED);
@@ -1257,19 +1312,15 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
         result == CTAP2_ERR_PIN_AUTH_BLOCKED) {
         workflow_active = false;
         pin_challenge_active = false;
+        pin_token_ready = false;
+        pin_management_workflow = false;
         terminal_status_pending = false;
         wrong_pin_notice_pending = false;
         show_status(FK_STATUS_BLOCKED);
         return;
     }
 
-    if (fk_is_authentication_pin_token(event)) {
-        /*
-         * A successful ClientPIN command is not an authentication result.
-         * It belongs to this UI only after a real MC/GA request asked for PIN.
-         * Standalone PIN-token requests (for example from Windows key settings)
-         * are deliberately invisible to the authentication UI.
-         */
+    if (fk_is_pin_token_request(event)) {
         if (!workflow_active || !pin_challenge_active) {
             return;
         }
@@ -1277,11 +1328,45 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
         if (result == CTAP2_ERR_PIN_INVALID) {
             show_wrong_pin_notice();
         } else if (result == CTAP2_OK) {
+            /*
+             * Keep the authentication workflow alive until the following
+             * MakeCredential/GetAssertion response is received. Windows may
+             * issue management-only ClientPIN requests in between; those
+             * requests must not close or restart this screen.
+             */
             pin_challenge_active = false;
+            pin_token_ready = true;
             terminal_status_pending = false;
             wrong_pin_notice_pending = false;
             workflow_last_activity = board_millis();
             show_live_status(FK_STATUS_PROCESSING);
+        } else {
+            pin_token_ready = false;
+            defer_terminal_status(FK_STATUS_ERROR);
+        }
+        return;
+    }
+
+    if (fk_is_pin_change_request(event)) {
+        if (!pin_management_workflow || !workflow_active || !pin_challenge_active) {
+            return;
+        }
+
+        if (result == CTAP2_ERR_PIN_INVALID) {
+            show_wrong_pin_notice();
+        } else if (result == CTAP2_OK) {
+            /* PIN setup/change is complete, but is not a login success. */
+            workflow_active = false;
+            pin_challenge_active = false;
+            pin_token_ready = false;
+            pin_management_workflow = false;
+            terminal_status_pending = false;
+            wrong_pin_notice_pending = false;
+            cancel_latched = false;
+            if (view == FK_VIEW_STATUS) {
+                view = return_view;
+                render_current_view();
+            }
         } else {
             defer_terminal_status(FK_STATUS_ERROR);
         }
@@ -1295,6 +1380,9 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
     }
 
     if (fk_is_user_operation(event->command)) {
+        /* This response consumes the token, whether it succeeds or is rejected. */
+        pin_token_ready = false;
+
         if (result == CTAP2_ERR_PUAT_REQUIRED ||
             result == CTAP2_ERR_PIN_NOT_SET ||
             result == CTAP2_ERR_PIN_AUTH_INVALID) {
@@ -1302,9 +1390,15 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
             workflow_active = true;
             pin_challenge_active = true;
             terminal_status_pending = false;
-            wrong_pin_notice_pending = false;
             workflow_last_activity = board_millis();
-            show_live_status(FK_STATUS_ENTER_PIN);
+            /*
+             * Windows may retry GetAssertion immediately after a rejected PIN.
+             * Keep the wrong-PIN notice visible for its full display interval;
+             * poll_fido_status() will return to ENTER_PIN when it expires.
+             */
+            if (!wrong_pin_notice_pending) {
+                show_live_status(FK_STATUS_ENTER_PIN);
+            }
         } else if (result == CTAP2_ERR_PIN_INVALID) {
             pin_challenge_active = true;
             show_wrong_pin_notice();
@@ -1341,15 +1435,38 @@ static void process_ctap_event(const fk_ctap_event_t *event)
         const bool cancelled_management_request =
             event->command == CTAP_CREDENTIAL_MGMT ||
             (event->command == CTAP_CLIENT_PIN &&
-             event->subcommand == 0x09 &&
-             (event->permissions & (CTAP_PERMISSION_MC | CTAP_PERMISSION_GA)) == 0);
+             ((event->subcommand == 0x03 || event->subcommand == 0x04) ||
+              (event->subcommand == 0x09 &&
+               (event->permissions & (CTAP_PERMISSION_MC | CTAP_PERMISSION_GA)) == 0)));
 
         /*
          * A standalone ClientPIN / credential-management operation is not
          * an authentication workflow and must not produce an auth-cancelled
          * screen. The START event is queued before CANCEL for an active flow.
          */
-        if (!cancelled_management_request && workflow_active) {
+        if (cancelled_management_request) {
+            /*
+             * A management cancellation only closes a PIN-change workflow
+             * that this UI itself started. It must not dismiss an unrelated
+             * active WebAuthn authentication or its PIN prompt.
+             */
+            if (pin_management_workflow) {
+                cancel_latched = false;
+                workflow_active = false;
+                pin_challenge_active = false;
+                pin_token_ready = false;
+                pin_management_workflow = false;
+                terminal_status_pending = false;
+                wrong_pin_notice_pending = false;
+                if (view == FK_VIEW_STATUS) {
+                    view = return_view;
+                    render_current_view();
+                }
+            }
+            return;
+        }
+
+        if (workflow_active) {
             printf("FidoKey: CTAPHID_CANCEL received during authentication\n");
             cancel_latched = true;
             workflow_active = false;
@@ -1362,33 +1479,9 @@ static void process_ctap_event(const fk_ctap_event_t *event)
     }
 
     const bool user_operation = fk_is_user_operation(event->command);
-    const bool auth_pin_token = fk_is_authentication_pin_token(event);
+    const bool pin_token_request = fk_is_pin_token_request(event);
     const bool key_agreement =
         event->command == CTAP_CLIENT_PIN && event->subcommand == 0x02;
-
-    /*
-     * A successful MC/GA response is only a candidate final status while the
-     * host is quiet. If Windows starts another independent CTAP command before
-     * the debounce expires, discard that candidate instead of showing a stale
-     * success during PIN setup or authenticator management.
-     */
-    if (event->type == FK_CTAP_EVENT_START &&
-        terminal_status_pending &&
-        pending_terminal_status == FK_STATUS_SUCCESS &&
-        !user_operation &&
-        event->command != CTAP_GET_NEXT_ASSERTION) {
-        printf("FidoKey: discard pending success for follow-up CTAP cmd=%02X\n",
-               event->command);
-        terminal_status_pending = false;
-        workflow_active = false;
-        pin_challenge_active = false;
-        wrong_pin_notice_pending = false;
-        if (view == FK_VIEW_STATUS &&
-            status_screen == FK_STATUS_PROCESSING) {
-            view = return_view;
-            render_current_view();
-        }
-    }
 
     /*
      * GetNextAssertion is part of the preceding GetAssertion transaction.
@@ -1414,39 +1507,68 @@ static void process_ctap_event(const fk_ctap_event_t *event)
     if (event->type == FK_CTAP_EVENT_START) {
         if (user_operation) {
             /*
-             * Windows may retry GetAssertion while it is still preparing the
-             * PIN dialog. Do not clear an already active PIN challenge or
-             * flicker back to Processing on every retry.
+             * Windows may retry GetAssertion while preparing or retrying the
+             * PIN dialog. Keep a wrong-PIN notice visible for its full duration.
              */
-            if (workflow_active && pin_challenge_active) {
+            if (workflow_active &&
+                (pin_challenge_active || pin_token_ready)) {
                 terminal_status_pending = false;
-                wrong_pin_notice_pending = false;
                 workflow_last_activity = board_millis();
-                show_live_status(FK_STATUS_ENTER_PIN);
+                if (!wrong_pin_notice_pending) {
+                    show_live_status(pin_challenge_active ?
+                                     FK_STATUS_ENTER_PIN : FK_STATUS_PROCESSING);
+                }
             } else {
-                begin_authentication_workflow();
+                begin_authentication_workflow(event->command != CTAP_GET_ASSERTION);
             }
         } else if (fk_is_reset_operation(event->command)) {
-            begin_authentication_workflow();
+            begin_authentication_workflow(true);
         } else if (key_agreement && workflow_active &&
                    pin_challenge_active) {
             /*
-             * getKeyAgreement is relevant only after MC/GA explicitly returned
-             * a PIN-required status. A pending success is not a PIN challenge:
-             * Windows may issue unrelated ClientPIN commands afterwards.
+             * A standalone getKeyAgreement can be part of Windows key
+             * management. Only keep showing the PIN prompt when an earlier
+             * MC/GA request explicitly established the PIN challenge.
              */
+            terminal_status_pending = false;
+            workflow_last_activity = board_millis();
+            if (!wrong_pin_notice_pending) {
+                show_live_status(FK_STATUS_ENTER_PIN);
+            }
+        } else if (fk_is_pin_change_request(event)) {
+            /*
+             * Windows PIN setup/change requests follow the same ClientPIN
+             * key-agreement exchange, but their final result is not a login.
+             * They own a separate workflow and must not replace an active
+             * WebAuthn authentication.
+             */
+            if (!workflow_active) {
+                begin_authentication_workflow(true);
+                pin_management_workflow = true;
+            }
+
+            if (pin_management_workflow) {
+                pin_challenge_active = true;
+                terminal_status_pending = false;
+                workflow_last_activity = board_millis();
+                if (!wrong_pin_notice_pending) {
+                    show_live_status(FK_STATUS_ENTER_PIN);
+                }
+            }
+        } else if (pin_token_request) {
+            /*
+             * Also accept hosts that begin directly with an authentication
+             * PIN-token request rather than first sending PUAT_REQUIRED.
+             */
+            if (!workflow_active) {
+                begin_authentication_workflow(true);
+            }
             pin_challenge_active = true;
             terminal_status_pending = false;
-            wrong_pin_notice_pending = false;
             workflow_last_activity = board_millis();
-            show_live_status(FK_STATUS_ENTER_PIN);
-        } else if (auth_pin_token &&
-                   workflow_active && pin_challenge_active) {
-            /* Keep the existing PIN prompt; token retrieval is intermediate. */
-            terminal_status_pending = false;
-            wrong_pin_notice_pending = false;
-            workflow_last_activity = board_millis();
-            show_live_status(FK_STATUS_ENTER_PIN);
+            if (!wrong_pin_notice_pending) {
+                show_live_status(FK_STATUS_ENTER_PIN);
+            }
         }
         return;
     }
@@ -1454,7 +1576,8 @@ static void process_ctap_event(const fk_ctap_event_t *event)
     if (event->type == FK_CTAP_EVENT_FINISH &&
         (user_operation ||
          fk_is_reset_operation(event->command) ||
-         (auth_pin_token && workflow_active && pin_challenge_active) ||
+         ((pin_token_request || fk_is_pin_change_request(event)) &&
+          workflow_active && pin_challenge_active) ||
          (key_agreement && workflow_active && pin_challenge_active &&
           event->status != CTAP2_OK))) {
         finish_authentication_request(event);
@@ -1572,6 +1695,8 @@ static void poll_fido_status(void)
             terminal_status_pending = false;
             workflow_active = false;
             pin_challenge_active = false;
+            pin_token_ready = false;
+            pin_management_workflow = false;
             wrong_pin_notice_pending = false;
             show_status(final_status);
             return;
@@ -1582,6 +1707,8 @@ static void poll_fido_status(void)
             terminal_status_pending = false;
             workflow_active = false;
             pin_challenge_active = false;
+            pin_token_ready = false;
+            pin_management_workflow = false;
             wrong_pin_notice_pending = false;
             view = return_view;
             render_current_view();
@@ -1615,6 +1742,8 @@ static void fidokey_ui_task(void *arg)
     cancel_latched = false;
     workflow_active = false;
     pin_challenge_active = false;
+    pin_token_ready = false;
+    pin_management_workflow = false;
     terminal_status_pending = false;
     wrong_pin_notice_pending = false;
 

@@ -539,12 +539,15 @@ int driver_process_usb_packet_hid(uint16_t read) {
                  (msg_packet.len == 0 || (msg_packet.len == msg_packet.current_len && msg_packet.len > 0))) {
             thread_type = 2;
             select_app(fido_aid + 1, fido_aid[0]);
-            if (msg_packet.current_len == msg_packet.len && msg_packet.len > 0) {
-                apdu_sent = cbor_process(last_cmd, msg_packet.data, msg_packet.len);
-            }
-            else {
-                apdu_sent = cbor_process(last_cmd, ctap_req->init.data, MSG_LEN(ctap_req));
-            }
+
+            const uint8_t *request_data =
+                (msg_packet.current_len == msg_packet.len && msg_packet.len > 0) ?
+                msg_packet.data : ctap_req->init.data;
+            const size_t request_length =
+                (msg_packet.current_len == msg_packet.len && msg_packet.len > 0) ?
+                msg_packet.len : MSG_LEN(ctap_req);
+
+            apdu_sent = cbor_process(last_cmd, request_data, request_length);
             msg_packet.len = msg_packet.current_len = 0;
             last_packet_time = 0;
             if (apdu_sent < 0) {
