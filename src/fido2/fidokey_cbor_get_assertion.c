@@ -214,8 +214,13 @@ int cbor_get_assertion(const uint8_t *data, size_t len, bool next) {
      * GetNextAssertion is a continuation and must not trigger this check.
      */
     if (next == false && pinUvAuthParam.present == false &&
-        options.uv == ptrue && file_has_data(ef_pin)) {
-        /* Ask the platform to obtain a PIN token before continuing. */
+        file_has_data(ef_pin)) {
+        /*
+         * A configured PIN is the authenticator's user-verification method.
+         * Require a PIN/UV auth parameter whether the client omitted "uv"
+         * or explicitly requested UV. Do not apply this to GetNextAssertion.
+         */
+        printf("FidoKey: GetAssertion requires PIN/UV token\\n");
         CBOR_ERROR(CTAP2_ERR_PUAT_REQUIRED);
     }
 
