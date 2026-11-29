@@ -33,32 +33,6 @@ static portMUX_TYPE mutex = portMUX_INITIALIZER_UNLOCKED;
 
 extern void init_fido();
 
-extern void fidokey_ctap_request_started(uint8_t command,
-                                         const uint8_t *data, size_t length);
-extern void fidokey_ctap_request_finished(uint8_t command,
-                                          const uint8_t *data, size_t length,
-                                          uint8_t status);
-
-__attribute__((weak)) void fidokey_ctap_request_started(uint8_t command,
-                                                         const uint8_t *data,
-                                                         size_t length)
-{
-    (void)command;
-    (void)data;
-    (void)length;
-}
-
-__attribute__((weak)) void fidokey_ctap_request_finished(uint8_t command,
-                                                          const uint8_t *data,
-                                                          size_t length,
-                                                          uint8_t status)
-{
-    (void)command;
-    (void)data;
-    (void)length;
-    (void)status;
-}
-
 __attribute__((weak)) void fidokey_ctaphid_cancel_received(void)
 {
 }
@@ -72,9 +46,6 @@ __attribute__((weak)) bool fidokey_presence_is_pending(void)
 bool is_nk = false;
 uint8_t (*get_version_major)() = NULL;
 uint8_t (*get_version_minor)() = NULL;
-
-static bool fidokey_ctap_request_pending;
-static uint8_t fidokey_ctap_request_command;
 
 static usb_buffer_t *hid_rx = NULL, *hid_tx = NULL;
 
@@ -576,28 +547,10 @@ int driver_process_usb_packet_hid(uint16_t read) {
                 (msg_packet.current_len == msg_packet.len && msg_packet.len > 0) ?
                 msg_packet.len : MSG_LEN(ctap_req);
 
-            /*
-             * Notify the FidoKey UI about complete CTAP CBOR requests.
-             * Vendor CBOR commands are intentionally excluded.
-             */
-            if (last_cmd == CTAPHID_CBOR && request_length > 0) {
-                fidokey_ctap_request_command = request_data[0];
-                fidokey_ctap_request_pending = true;
-                fidokey_ctap_request_started(request_data[0],
-                                             request_data + 1,
-                                             request_length - 1);
-            }
-
             apdu_sent = cbor_process(last_cmd, request_data, request_length);
             msg_packet.len = msg_packet.current_len = 0;
             last_packet_time = 0;
             if (apdu_sent < 0) {
-                if (fidokey_ctap_request_pending) {
-                    fidokey_ctap_request_finished(
-                        fidokey_ctap_request_command, NULL, 0,
-                        (uint8_t)(-apdu_sent));
-                    fidokey_ctap_request_pending = false;
-                }
                 return ctap_error((uint8_t)(-apdu_sent));
             }
             send_keepalive();
@@ -638,22 +591,6 @@ void send_keepalive() {
 }
 
 void driver_exec_finished_hid(uint16_t size_next) {
-    if (thread_type == 2 && fidokey_ctap_request_pending) {
-        /*
-         * CTAPHID CBOR responses start with the CTAP status byte itself:
-         * 0x00 means success, while values such as 0x31 (PIN_INVALID) and
-         * 0x36 (PUAT_REQUIRED) are reported directly in this first byte.
-         */
-        const uint8_t ctap_status = ctap_resp->init.data[0];
-
-        fidokey_ctap_request_finished(
-            fidokey_ctap_request_command,
-            size_next > 0 ? ctap_resp->init.data : NULL,
-            size_next,
-            ctap_status);
-        fidokey_ctap_request_pending = false;
-    }
-
     if (size_next > 0) {
         if (thread_type == 2 && apdu.sw != 0) {
             ctap_error(apdu.sw & 0xff);
