@@ -25,6 +25,7 @@ extern uint8_t cbor_cmd;
 extern const uint8_t *cbor_data;
 extern size_t cbor_len;
 extern bool cancel_button;
+extern uint8_t last_cmd;
 
 extern int load_keydev(uint8_t key[32]);
 extern int encrypt_keydev_f1(const uint8_t keydev[32]);
@@ -94,6 +95,7 @@ static bool workflow_active;
 static bool cancel_latched;
 static bool terminal_status_pending;
 static fk_status_t pending_terminal_status;
+static uint8_t last_hid_command_seen;
 static uint32_t workflow_last_activity;
 
 static size_t utf8_chars(const char *text)
@@ -981,7 +983,13 @@ static bool ctap_cancel_received(void)
      * sets cancel_button. Check the actual HID response as well: the flag
      * can be short-lived while the worker is leaving its presence wait.
      */
-    return cancel_button ||
+    const uint8_t hid_command = last_cmd;
+    const bool new_cancel_command =
+        hid_command == CTAPHID_CANCEL &&
+        last_hid_command_seen != CTAPHID_CANCEL;
+    last_hid_command_seen = hid_command;
+
+    return cancel_button || new_cancel_command ||
            (ctap_resp != NULL &&
             ctap_resp->init.cmd == CTAPHID_ERROR &&
             ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL);
@@ -1058,6 +1066,8 @@ static void finish_ctap_request(void)
 
     if (cancel_latched || ctap_cancel_received() ||
         ctap_resp == NULL ||
+        ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
+        ctap_resp->init.data[0] == CTAP2_ERR_USER_ACTION_TIMEOUT ||
         ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED) {
         workflow_active = false;
         terminal_status_pending = false;
