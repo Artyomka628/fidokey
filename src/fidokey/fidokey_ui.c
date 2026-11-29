@@ -1380,29 +1380,35 @@ static bool handle_presence_touch(bool down)
                 presence_touch_ignore_until_release = false;
                 status_dirty = true;
             }
-        } else if (down) {
-            if (!presence_touch_active) {
+        } else {
+            if (down && !presence_touch_active) {
                 presence_touch_active = true;
                 presence_touch_started = now;
                 presence_last_redraw = now;
                 status_dirty = true;
             }
 
-            if (now - presence_touch_started >= FK_PRESENCE_HOLD_MS) {
+            /*
+             * Check the hold duration even on the release sample. Otherwise a
+             * release just after the one-second mark could miss the last poll.
+             */
+            if (presence_touch_active &&
+                now - presence_touch_started >= FK_PRESENCE_HOLD_MS) {
                 presence_confirmed = true;
                 presence_prompt_active = false;
                 presence_touch_active = false;
-                presence_touch_ignore_until_release = true;
+                presence_touch_ignore_until_release = down;
                 fidokey_presence_confirm();
                 show_live_status(FK_STATUS_PROCESSING);
-            } else if (now - presence_last_redraw >= FK_PRESENCE_REDRAW_MS) {
+            } else if (presence_touch_active && !down) {
+                /* Releasing early resets the one-second confirmation. */
+                presence_touch_active = false;
+                status_dirty = true;
+            } else if (presence_touch_active &&
+                       now - presence_last_redraw >= FK_PRESENCE_REDRAW_MS) {
                 presence_last_redraw = now;
                 status_dirty = true;
             }
-        } else if (presence_touch_active) {
-            /* Releasing early resets the one-second confirmation. */
-            presence_touch_active = false;
-            status_dirty = true;
         }
 
         return true;
