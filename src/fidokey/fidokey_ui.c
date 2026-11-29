@@ -1414,10 +1414,6 @@ static void process_ctap_event(const fk_ctap_event_t *event)
          */
         if (cancelled_management_request) {
             /*
-             * A cancelled Windows key-management flow is not a failed login.
-             * It must still release any PIN prompt started by getKeyAgreement.
-             */
-            /*
              * A management cancellation only closes a PIN-change workflow
              * that this UI itself started. It must not dismiss an unrelated
              * active WebAuthn authentication or its PIN prompt.
