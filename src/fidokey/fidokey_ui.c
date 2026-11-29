@@ -39,7 +39,7 @@ extern void fidokey_presence_cancel(void);
 #define FK_STATUS_MS 2600
 #define FK_PRESENCE_HOLD_MS 1000
 #define FK_PRESENCE_REDRAW_MS 50
-#define FK_WORKFLOW_SETTLE_MS 15000
+#define FK_WORKFLOW_SETTLE_MS 500
 #define FK_WRONG_PIN_NOTICE_MS 1400
 #define FK_LIST_TOP 40
 #define FK_LIST_ROW_HEIGHT 16
