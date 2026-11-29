@@ -306,7 +306,7 @@ bool fk_touch_get_point(int *x, int *y)
      * In the usual portrait mounting, raw X runs right-to-left while raw Y
      * runs top-to-bottom. Reversed calibration endpoints handle the X flip.
      */
-    *x = map_touch(raw_x, FK_TOUCH_X_MAX, FK_TOUCH_X_MIN, 0, FK_DISPLAY_WIDTH - 1);
+    *x = map_touch(raw_x, FK_TOUCH_X_MIN, FK_TOUCH_X_MAX, 0, FK_DISPLAY_WIDTH - 1);
     *y = map_touch(raw_y, FK_TOUCH_Y_MIN, FK_TOUCH_Y_MAX, 0, FK_DISPLAY_HEIGHT - 1);
 
     if (!logged_touch) {
