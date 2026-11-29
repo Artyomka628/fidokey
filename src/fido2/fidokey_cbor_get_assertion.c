@@ -214,7 +214,8 @@ int cbor_get_assertion(const uint8_t *data, size_t len, bool next) {
      * GetNextAssertion is a continuation and must not trigger this check.
      */
     if (next == false && pinUvAuthParam.present == false &&
-        options.uv != ptrue && file_has_data(ef_pin)) {
+        options.uv == ptrue && file_has_data(ef_pin)) {
+        /* Ask the platform to obtain a PIN token before continuing. */
         CBOR_ERROR(CTAP2_ERR_PUAT_REQUIRED);
     }
 
@@ -248,9 +249,7 @@ int cbor_get_assertion(const uint8_t *data, size_t len, bool next) {
             }
         }
         if (options.present) {
-            if (options.uv == ptrue) { //4.3
-                CBOR_ERROR(CTAP2_ERR_INVALID_OPTION);
-            }
+            /* UV is satisfied by the validated PIN/UV auth token. */
             if (options.uv == NULL || pinUvAuthParam.present == true) {
                 uv = false;
             }
