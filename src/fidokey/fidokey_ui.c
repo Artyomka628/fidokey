@@ -1392,8 +1392,9 @@ static void process_ctap_event(const fk_ctap_event_t *event)
         const bool cancelled_management_request =
             event->command == CTAP_CREDENTIAL_MGMT ||
             (event->command == CTAP_CLIENT_PIN &&
-             event->subcommand == 0x09 &&
-             (event->permissions & (CTAP_PERMISSION_MC | CTAP_PERMISSION_GA)) == 0);
+             ((event->subcommand == 0x03 || event->subcommand == 0x04) ||
+              (event->subcommand == 0x09 &&
+               (event->permissions & (CTAP_PERMISSION_MC | CTAP_PERMISSION_GA)) == 0)));
 
         /*
          * A standalone ClientPIN / credential-management operation is not
@@ -1505,6 +1506,20 @@ static void process_ctap_event(const fk_ctap_event_t *event)
              * management. Only keep showing the PIN prompt when an earlier
              * MC/GA request explicitly established the PIN challenge.
              */
+            terminal_status_pending = false;
+            workflow_last_activity = board_millis();
+            if (!wrong_pin_notice_pending) {
+                show_live_status(FK_STATUS_ENTER_PIN);
+            }
+        } else if (fk_is_pin_change_request(event)) {
+            /*
+             * Windows PIN setup/change requests follow the same ClientPIN
+             * key-agreement exchange, but their final result is not a login.
+             */
+            if (!workflow_active) {
+                begin_authentication_workflow();
+            }
+            pin_challenge_active = true;
             terminal_status_pending = false;
             workflow_last_activity = board_millis();
             if (!wrong_pin_notice_pending) {
