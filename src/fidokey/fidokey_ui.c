@@ -24,8 +24,9 @@ extern bool needs_power_cycle;
 extern uint8_t cbor_cmd;
 extern const uint8_t *cbor_data;
 extern size_t cbor_len;
-extern bool cancel_button;
-extern uint8_t last_cmd;
+/* Shared with the USB task; force fresh reads across ESP32 cores. */
+extern volatile bool cancel_button;
+extern volatile uint8_t last_cmd;
 
 extern int load_keydev(uint8_t key[32]);
 extern int encrypt_keydev_f1(const uint8_t keydev[32]);
