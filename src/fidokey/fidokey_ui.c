@@ -1243,7 +1243,7 @@ static bool fk_is_pin_change_request(const fk_ctap_event_t *event)
            (event->subcommand == 0x03 || event->subcommand == 0x04);
 }
 
-static void begin_authentication_workflow(void)
+static void begin_authentication_workflow(bool show_processing)
 {
     cancel_latched = false;
     presence_prompt_active = false;
@@ -1257,7 +1257,9 @@ static void begin_authentication_workflow(void)
     terminal_status_pending = false;
     wrong_pin_notice_pending = false;
     workflow_last_activity = board_millis();
-    show_live_status(FK_STATUS_PROCESSING);
+    if (show_processing) {
+        show_live_status(FK_STATUS_PROCESSING);
+    }
 }
 
 static void finish_authentication_request(const fk_ctap_event_t *event)
@@ -1268,6 +1270,27 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
            event->command, event->subcommand, event->permissions, result);
 
     if (cancel_latched) {
+        return;
+    }
+
+    /* An empty GetAssertion lookup is a normal result, not a UI failure. */
+    if (event->command == CTAP_GET_ASSERTION &&
+        result == CTAP2_ERR_NO_CREDENTIALS &&
+        !pin_challenge_active &&
+        !pin_token_ready &&
+        !pin_management_workflow &&
+        !wrong_pin_notice_pending) {
+        workflow_active = false;
+        pin_challenge_active = false;
+        pin_token_ready = false;
+        pin_management_workflow = false;
+        terminal_status_pending = false;
+        workflow_last_activity = board_millis();
+        if (view == FK_VIEW_STATUS && status_screen == FK_STATUS_PROCESSING) {
+            view = return_view;
+            render_current_view();
+        }
+        printf("FidoKey: ignoring GetAssertion NO_CREDENTIALS UI transition\n");
         return;
     }
 
@@ -1496,10 +1519,10 @@ static void process_ctap_event(const fk_ctap_event_t *event)
                                      FK_STATUS_ENTER_PIN : FK_STATUS_PROCESSING);
                 }
             } else {
-                begin_authentication_workflow();
+                begin_authentication_workflow(event->command != CTAP_GET_ASSERTION);
             }
         } else if (fk_is_reset_operation(event->command)) {
-            begin_authentication_workflow();
+            begin_authentication_workflow(true);
         } else if (key_agreement && workflow_active &&
                    pin_challenge_active) {
             /*
@@ -1520,7 +1543,7 @@ static void process_ctap_event(const fk_ctap_event_t *event)
              * WebAuthn authentication.
              */
             if (!workflow_active) {
-                begin_authentication_workflow();
+                begin_authentication_workflow(true);
                 pin_management_workflow = true;
             }
 
@@ -1538,7 +1561,7 @@ static void process_ctap_event(const fk_ctap_event_t *event)
              * PIN-token request rather than first sending PUAT_REQUIRED.
              */
             if (!workflow_active) {
-                begin_authentication_workflow();
+                begin_authentication_workflow(true);
             }
             pin_challenge_active = true;
             terminal_status_pending = false;
