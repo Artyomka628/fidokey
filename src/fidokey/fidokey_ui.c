@@ -983,9 +983,8 @@ static uint32_t current_request_fingerprint(void)
 static bool ctap_cancel_received(void)
 {
     /*
-     * SDK response buffers and cancel flags can retain stale values during
-     * startup. A cancellation is meaningful only while a CTAP exchange is
-     * actually active.
+     * Use the live HID command and SDK cancellation flag only. The response
+     * buffer is reused and can still contain a previous CTAPHID_ERROR.
      */
     const uint8_t hid_command = last_cmd;
     const bool new_cancel_command =
@@ -998,10 +997,7 @@ static bool ctap_cancel_received(void)
         return false;
     }
 
-    return cancel_button || new_cancel_command ||
-           (ctap_resp != NULL &&
-            ctap_resp->init.cmd == CTAPHID_ERROR &&
-            ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL);
+    return cancel_button || new_cancel_command;
 }
 
 static fk_request_kind_t classify_current_request(void)
@@ -1085,14 +1081,22 @@ static void finish_ctap_request(void)
     active_request_fingerprint = 0;
 
     if (cancel_latched || ctap_cancel_received() ||
-        ctap_resp == NULL ||
-        ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
-        ctap_resp->init.data[0] == CTAP2_ERR_USER_ACTION_TIMEOUT ||
-        ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED) {
+        (ctap_resp != NULL &&
+         (ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
+          ctap_resp->init.data[0] == CTAP2_ERR_USER_ACTION_TIMEOUT ||
+          ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED))) {
         workflow_active = false;
         terminal_status_pending = false;
         wrong_pin_notice_pending = false;
         show_status(FK_STATUS_CANCELLED);
+        return;
+    }
+
+    if (ctap_resp == NULL) {
+        workflow_active = false;
+        terminal_status_pending = false;
+        wrong_pin_notice_pending = false;
+        show_status(FK_STATUS_ERROR);
         return;
     }
 
