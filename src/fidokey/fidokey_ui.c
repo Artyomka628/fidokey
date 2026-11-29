@@ -1351,6 +1351,30 @@ static void process_ctap_event(const fk_ctap_event_t *event)
     const bool key_agreement =
         event->command == CTAP_CLIENT_PIN && event->subcommand == 0x02;
 
+    /*
+     * A successful MC/GA response is only a candidate final status while the
+     * host is quiet. If Windows starts another independent CTAP command before
+     * the debounce expires, discard that candidate instead of showing a stale
+     * success during PIN setup or authenticator management.
+     */
+    if (event->type == FK_CTAP_EVENT_START &&
+        terminal_status_pending &&
+        pending_terminal_status == FK_STATUS_SUCCESS &&
+        !user_operation &&
+        event->command != CTAP_GET_NEXT_ASSERTION) {
+        printf("FidoKey: discard pending success for follow-up CTAP cmd=%02X\n",
+               event->command);
+        terminal_status_pending = false;
+        workflow_active = false;
+        pin_challenge_active = false;
+        wrong_pin_notice_pending = false;
+        if (view == FK_VIEW_STATUS &&
+            status_screen == FK_STATUS_PROCESSING) {
+            view = return_view;
+            render_current_view();
+        }
+    }
+
     if (event->type == FK_CTAP_EVENT_START) {
         if (user_operation) {
             begin_authentication_workflow();
