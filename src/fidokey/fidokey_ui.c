@@ -1379,6 +1379,27 @@ static void process_ctap_event(const fk_ctap_event_t *event)
         }
     }
 
+    /*
+     * GetNextAssertion is part of the preceding GetAssertion transaction.
+     * Keep its pending result open until the continuation has completed.
+     */
+    if (event->type == FK_CTAP_EVENT_START &&
+        event->command == CTAP_GET_NEXT_ASSERTION &&
+        workflow_active && terminal_status_pending) {
+        workflow_last_activity = board_millis();
+        return;
+    }
+
+    if (event->type == FK_CTAP_EVENT_FINISH &&
+        event->command == CTAP_GET_NEXT_ASSERTION &&
+        workflow_active && terminal_status_pending) {
+        workflow_last_activity = board_millis();
+        if (event->status != CTAP2_OK) {
+            defer_terminal_status(FK_STATUS_ERROR);
+        }
+        return;
+    }
+
     if (event->type == FK_CTAP_EVENT_START) {
         if (user_operation) {
             begin_authentication_workflow();
