@@ -26,7 +26,7 @@ static portMUX_TYPE mutex = portMUX_INITIALIZER_UNLOCKED;
 #else
 #include "emulation.h"
 #endif
-#include "ctap_hid.h"
+#include "../../pico-keys-sdk/src/usb/hid/ctap_hid.h"
 #include "pico_keys_version.h"
 #include "apdu.h"
 #include "usb.h"

@@ -20,7 +20,6 @@ idf_component_register(
         ../../pico-keys-sdk/src/fs
         ../../pico-keys-sdk/src/rng
         ../../pico-keys-sdk/src/usb
-        ../../pico-keys-sdk/src/usb/hid
         ../../pico-keys-sdk/src/led
         ../../pico-keys-sdk/tinycbor/src
         ../../pico-fido/src
