@@ -644,7 +644,7 @@ void driver_exec_finished_hid(uint16_t size_next) {
          * errors are returned as the first byte of the CBOR payload (0x00-0x3F);
          * successful command responses begin with a CBOR map or are empty.
          */
-        uint8_t ctap_status = CTAP2_OK;
+        uint8_t ctap_status = 0; /* CTAP2_OK */
         if (size_next > 1) {
             const uint8_t response_status = ctap_resp->init.data[1];
             if (response_status < 0x40) {
