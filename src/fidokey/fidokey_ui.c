@@ -90,7 +90,8 @@ static fk_request_kind_t active_request_kind = FK_REQUEST_IGNORED;
 static uint32_t active_request_fingerprint;
 static bool workflow_active;
 static bool cancel_latched;
-static bool success_pending;
+static bool terminal_status_pending;
+static fk_status_t pending_terminal_status;
 static uint32_t workflow_last_activity;
 
 static size_t utf8_chars(const char *text)
@@ -196,11 +197,12 @@ static void scan_resident_keys(void)
             item->rp_fid = rp_file->fid;
             item->credential_count = rp_data[0];
 
-            if (rp_id_len >= sizeof(item->rp_id)) {
-                rp_id_len = sizeof(item->rp_id) - 1;
+            size_t copy_len = rp_id_len;
+            if (copy_len >= sizeof(item->rp_id)) {
+                copy_len = sizeof(item->rp_id) - 1;
             }
-            memcpy(item->rp_id, rp_data + 33, rp_id_len);
-            item->rp_id[rp_id_len] = '\0';
+            memcpy(item->rp_id, rp_data + 33, copy_len);
+            item->rp_id[copy_len] = '\0';
         }
     }
 
@@ -211,7 +213,7 @@ static void scan_resident_keys(void)
     static bool scan_logged;
     if (!scan_logged || key_count > 0) {
         printf("FidoKey: resident keys: dynamic=%u, RP records=%u, "
-               "matching credentials=%u, listed=%u\\n",
+               "matching credentials=%u, listed=%u\n",
                (unsigned)dynamic_files, (unsigned)rp_records,
                (unsigned)credential_records, (unsigned)key_count);
         scan_logged = true;
@@ -1024,6 +1026,15 @@ static void show_live_status(fk_status_t status)
 }
 
 
+static void defer_terminal_status(fk_status_t status)
+{
+    workflow_active = true;
+    terminal_status_pending = true;
+    pending_terminal_status = status;
+    workflow_last_activity = board_millis();
+    show_live_status(FK_STATUS_PROCESSING);
+}
+
 static void finish_ctap_request(void)
 {
     const fk_request_kind_t completed_kind = active_request_kind;
@@ -1035,7 +1046,7 @@ static void finish_ctap_request(void)
         ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
         ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED) {
         workflow_active = false;
-        success_pending = false;
+        terminal_status_pending = false;
         show_status(FK_STATUS_CANCELLED);
         return;
     }
@@ -1046,44 +1057,43 @@ static void finish_ctap_request(void)
         result == CTAP2_ERR_PIN_BLOCKED ||
         result == CTAP2_ERR_PIN_AUTH_BLOCKED) {
         workflow_active = false;
+        terminal_status_pending = false;
         show_status(FK_STATUS_BLOCKED);
         return;
     }
 
     switch (completed_kind) {
         case FK_REQUEST_PIN_PROMPT:
-            if (result == CTAP2_OK) {
-                workflow_active = true;
-                show_live_status(FK_STATUS_ENTER_PIN);
-            } else {
-                workflow_active = false;
-                show_status(FK_STATUS_ERROR);
-            }
+            /* getKeyAgreement is not a request for the user's PIN. */
+            workflow_active = true;
+            terminal_status_pending = false;
+            show_live_status(FK_STATUS_PROCESSING);
             break;
 
         case FK_REQUEST_PIN_TOKEN:
             if (result == CTAP2_ERR_PIN_INVALID) {
-                workflow_active = false;
-                show_status(FK_STATUS_WRONG_PIN);
+                defer_terminal_status(FK_STATUS_WRONG_PIN);
             } else if (result == CTAP2_OK) {
-                /* A valid PIN token is only an intermediate step. */
+                /* A valid PIN token is an intermediate step, not authentication success. */
                 workflow_active = true;
+                terminal_status_pending = false;
+                workflow_last_activity = board_millis();
                 show_live_status(FK_STATUS_PROCESSING);
             } else {
-                workflow_active = false;
-                show_status(FK_STATUS_ERROR);
+                defer_terminal_status(FK_STATUS_ERROR);
             }
             break;
 
         case FK_REQUEST_PIN_CHANGE:
             if (result == CTAP2_OK) {
-                /* setPIN/changePIN succeeded; the browser may still create/use a credential. */
+                /* setPIN/changePIN is only a setup step; the browser may continue. */
                 workflow_active = true;
+                terminal_status_pending = false;
+                workflow_last_activity = board_millis();
                 show_live_status(FK_STATUS_PROCESSING);
             } else {
-                workflow_active = false;
-                show_status(result == CTAP2_ERR_PIN_INVALID ?
-                            FK_STATUS_WRONG_PIN : FK_STATUS_ERROR);
+                defer_terminal_status(result == CTAP2_ERR_PIN_INVALID ?
+                                      FK_STATUS_WRONG_PIN : FK_STATUS_ERROR);
             }
             break;
 
@@ -1091,34 +1101,27 @@ static void finish_ctap_request(void)
         case FK_REQUEST_NEXT_ASSERTION:
             if (result == CTAP2_ERR_PUAT_REQUIRED ||
                 result == CTAP2_ERR_PIN_NOT_SET) {
-                /* Only a missing PIN/token should prompt for PIN entry. */
+                /* Prompt only when the authenticator explicitly says the PIN/token is missing. */
                 workflow_active = true;
-                success_pending = false;
-                show_live_status(FK_STATUS_ENTER_PIN);
-            } else if (result == CTAP2_ERR_PIN_INVALID ||
-                       result == CTAP2_ERR_PIN_AUTH_INVALID) {
-                workflow_active = false;
-                success_pending = false;
-                show_status(FK_STATUS_WRONG_PIN);
-            } else if (result == CTAP2_OK) {
-                /*
-                 * MakeCredential/GetAssertion is only a success candidate here.
-                 * Keep the workflow open briefly so chained CTAP requests (notably
-                 * GetNextAssertion) cannot produce a sequence of success screens.
-                 */
-                workflow_active = true;
-                success_pending = true;
+                terminal_status_pending = false;
                 workflow_last_activity = board_millis();
-                show_live_status(FK_STATUS_PROCESSING);
+                show_live_status(FK_STATUS_ENTER_PIN);
+            } else if (result == CTAP2_ERR_PIN_INVALID) {
+                defer_terminal_status(FK_STATUS_WRONG_PIN);
+            } else if (result == CTAP2_ERR_PIN_AUTH_INVALID) {
+                /* Invalid token/auth parameter is not a request to enter the PIN again. */
+                defer_terminal_status(FK_STATUS_ERROR);
+            } else if (result == CTAP2_OK) {
+                /* A successful MC/GA is only a candidate until the CTAP sequence goes quiet. */
+                defer_terminal_status(FK_STATUS_SUCCESS);
             } else if (result == CTAP2_ERR_OPERATION_PENDING ||
                        result == CTAP2_ERR_USER_ACTION_PENDING) {
                 workflow_active = true;
-                success_pending = false;
+                terminal_status_pending = false;
+                workflow_last_activity = board_millis();
                 show_live_status(FK_STATUS_PROCESSING);
             } else {
-                workflow_active = false;
-                success_pending = false;
-                show_status(FK_STATUS_ERROR);
+                defer_terminal_status(FK_STATUS_ERROR);
             }
             break;
 
@@ -1127,7 +1130,6 @@ static void finish_ctap_request(void)
             break;
     }
 }
-
 static void poll_fido_status(void)
 {
     const bool busy = is_busy();
@@ -1136,7 +1138,7 @@ static void poll_fido_status(void)
     if (cancel_button && !cancel_latched) {
         cancel_latched = true;
         workflow_active = false;
-        success_pending = false;
+        terminal_status_pending = false;
         show_status(FK_STATUS_CANCELLED);
     }
 
@@ -1146,8 +1148,8 @@ static void poll_fido_status(void)
             active_request_fingerprint = fingerprint;
             active_request_kind = classify_current_request();
 
-            /* Any new host command extends the quiet window for a pending success. */
-            if (success_pending) {
+            /* Ignore auxiliary commands for status purposes, but let them extend a pending result. */
+            if (terminal_status_pending) {
                 workflow_last_activity = now;
             }
 
@@ -1155,9 +1157,7 @@ static void poll_fido_status(void)
                 cancel_latched = false;
                 workflow_active = true;
                 workflow_last_activity = now;
-                if (active_request_kind != FK_REQUEST_NEXT_ASSERTION) {
-                    success_pending = false;
-                }
+                terminal_status_pending = false;
             }
         }
 
@@ -1168,11 +1168,9 @@ static void poll_fido_status(void)
                 switch (active_request_kind) {
                     case FK_REQUEST_PIN_PROMPT:
                     case FK_REQUEST_USER_OPERATION:
-                        /* User-operation responses may tell us that a PIN is needed. */
-                        show_live_status(FK_STATUS_PROCESSING);
-                        break;
                     case FK_REQUEST_PIN_TOKEN:
                     case FK_REQUEST_PIN_CHANGE:
+                    case FK_REQUEST_NEXT_ASSERTION:
                         show_live_status(FK_STATUS_PROCESSING);
                         break;
                     case FK_REQUEST_IGNORED:
@@ -1197,16 +1195,18 @@ static void poll_fido_status(void)
     }
 
     if (workflow_active) {
-        if (success_pending && now - workflow_last_activity >= FK_WORKFLOW_SETTLE_MS) {
-            success_pending = false;
+        if (terminal_status_pending &&
+            now - workflow_last_activity >= FK_WORKFLOW_SETTLE_MS) {
+            const fk_status_t final_status = pending_terminal_status;
+            terminal_status_pending = false;
             workflow_active = false;
-            show_status(FK_STATUS_SUCCESS);
+            show_status(final_status);
             return;
         }
 
         if (now - workflow_last_activity > 90000) {
             /* The browser abandoned the operation without sending CTAPHID_CANCEL. */
-            success_pending = false;
+            terminal_status_pending = false;
             workflow_active = false;
             view = return_view;
             render_current_view();
@@ -1224,7 +1224,6 @@ static void poll_fido_status(void)
         render_current_view();
     }
 }
-
 static void fidokey_ui_task(void *arg)
 {
     (void)arg;
