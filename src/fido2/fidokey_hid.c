@@ -340,6 +340,26 @@ int driver_process_usb_packet_hid(uint16_t read) {
             (ctap_req->cid == CID_BROADCAST && (FRAME_TYPE(ctap_req) != TYPE_INIT || ctap_req->init.cmd != CTAPHID_INIT))) {
             return ctap_error(CTAP1_ERR_INVALID_CHANNEL);
         }
+
+        /*
+         * CANCEL is an out-of-band signal on the active channel. Handle it
+         * before the generic INIT parser updates last_cmd/last_req; it has no
+         * response of its own.
+         */
+        if (FRAME_TYPE(ctap_req) == TYPE_INIT &&
+            ctap_req->init.cmd == CTAPHID_CANCEL) {
+            if (MSG_LEN(ctap_req) != 0) {
+                return ctap_error(CTAP1_ERR_INVALID_LEN);
+            }
+            if (ctap_req->cid == last_req.cid && last_cmd == CTAPHID_CBOR) {
+                msg_packet.len = msg_packet.current_len = 0;
+                last_packet_time = 0;
+                cancel_button = true;
+                fidokey_ctaphid_cancel_received();
+            }
+            return 0;
+        }
+
         if (board_millis() < lock && ctap_req->cid != last_req.cid &&
             last_cmd_time + 100 > board_millis()) {
             return ctap_error(CTAP1_ERR_CHANNEL_BUSY);
@@ -524,14 +544,6 @@ int driver_process_usb_packet_hid(uint16_t read) {
                 return ctap_error((uint8_t)(-apdu_sent));
             }
             send_keepalive();
-        }
-        else if (ctap_req->init.cmd == CTAPHID_CANCEL) {
-            ctap_error(0x2D);
-            msg_packet.len = msg_packet.current_len = 0;
-            last_packet_time = 0;
-            cancel_button = true;
-            fidokey_ctaphid_cancel_received();
-            hid_tx[ITF_HID_CTAP].r_ptr = hid_tx[ITF_HID_CTAP].w_ptr = 0;
         }
         else {
             if (msg_packet.len == 0) {

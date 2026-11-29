@@ -7,12 +7,19 @@ if(NOT FK_FONT_RESULT EQUAL 0)
     message(FATAL_ERROR "Could not unpack FidoKey display font")
 endif()
 
+set_source_files_properties(
+    "${CMAKE_CURRENT_LIST_DIR}/../../pico-fido/src/fido/cbor_make_credential.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../../pico-fido/src/fido/cbor_get_assertion.c"
+    PROPERTIES COMPILE_DEFINITIONS "check_user_presence=fidokey_check_user_presence"
+)
+
 idf_component_register(
     SRCS
         ${SOURCES}
         ${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_display.c
         ${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_display_lgfx.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_ui.c
+        ${CMAKE_CURRENT_LIST_DIR}/../fidokey/fidokey_presence.c
     INCLUDE_DIRS
         .
         ../fidokey

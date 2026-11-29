@@ -29,9 +29,16 @@ extern int check_keydev_encrypted(const uint8_t pin_token[32]);
 extern int resetPinUvAuthToken(void);
 extern int resetPersistentPinUvAuthToken(void);
 
+extern bool fidokey_presence_init(void);
+extern bool fidokey_presence_is_pending(void);
+extern void fidokey_presence_confirm(void);
+extern void fidokey_presence_cancel(void);
+
 #define FK_VISIBLE_KEYS 10
 #define FK_PIN_MAX 63
 #define FK_STATUS_MS 2600
+#define FK_PRESENCE_HOLD_MS 1000
+#define FK_PRESENCE_REDRAW_MS 50
 #define FK_WORKFLOW_SETTLE_MS 15000
 #define FK_WRONG_PIN_NOTICE_MS 1400
 #define FK_LIST_TOP 40
@@ -90,6 +97,12 @@ static uint32_t status_started, last_touch_ms;
 static bool touch_was_down, status_dirty;
 static int touch_start_x, touch_start_y, touch_last_x, touch_last_y;
 static bool startup_display_ready;
+static bool presence_prompt_active;
+static bool presence_touch_active;
+static bool presence_touch_ignore_until_release;
+static bool presence_confirmed;
+static uint32_t presence_touch_started;
+static uint32_t presence_last_redraw;
 static bool pending_old_pin_legacy;
 static bool workflow_active;
 static bool cancel_latched;
@@ -107,6 +120,7 @@ static bool ctap_request_in_progress;
 static uint8_t current_ctap_command;
 static uint8_t current_ctap_subcommand;
 static uint8_t current_ctap_permissions;
+static bool host_cancel_requested;
 
 static size_t utf8_chars(const char *text)
 {
@@ -412,6 +426,24 @@ static void draw_status(void)
         draw_center_in(4, FK_DISPLAY_WIDTH - 4, 142, first, FK_COLOR_WHITE, 1);
         draw_center_in(4, FK_DISPLAY_WIDTH - 4, 164, second, FK_COLOR_WHITE, 1);
         if (third) draw_center_in(4, FK_DISPLAY_WIDTH - 4, 186, third, FK_COLOR_WHITE, 1);
+    }
+
+    if (status_screen == FK_STATUS_CONFIRM) {
+        draw_center_in(4, FK_DISPLAY_WIDTH - 4, 202,
+                       "Удерживайте экран", FK_COLOR_WHITE, 1);
+        draw_center_in(4, FK_DISPLAY_WIDTH - 4, 220,
+                       "1 секунду", FK_COLOR_WHITE, 1);
+
+        fk_display_draw_rect(28, 246, 184, 12, FK_COLOR_WHITE);
+        int progress = 0;
+        if (presence_touch_active) {
+            uint32_t elapsed = board_millis() - presence_touch_started;
+            if (elapsed > FK_PRESENCE_HOLD_MS) elapsed = FK_PRESENCE_HOLD_MS;
+            progress = (int)((elapsed * 180U) / FK_PRESENCE_HOLD_MS);
+        }
+        if (progress > 0) {
+            fk_display_fill_rect(30, 248, progress, 8, FK_COLOR_WHITE);
+        }
     }
 
     /* Status pages are full-screen; navigation belongs to the home/settings pages. */
@@ -1030,6 +1062,7 @@ void fidokey_ctap_request_started(uint8_t command,
     }
 
     portENTER_CRITICAL(&fk_ctap_event_mux);
+    host_cancel_requested = false;
     ctap_request_in_progress = true;
     current_ctap_command = command;
     current_ctap_subcommand = subcommand;
@@ -1043,20 +1076,28 @@ void fidokey_ctap_request_finished(uint8_t command,
                                   const uint8_t *data, size_t length,
                                   uint8_t status)
 {
-    uint8_t subcommand = 0xFF;
-    uint8_t permissions = 0;
-
-    if (command == CTAP_CLIENT_PIN) {
-        get_client_pin_fields(data, length, &subcommand, &permissions);
-    }
+    (void)data;
+    (void)length;
 
     portENTER_CRITICAL(&fk_ctap_event_mux);
+
+    /*
+     * Do not parse the receive buffer again here. It may already contain
+     * CTAPHID_CANCEL; use the immutable request metadata captured at START.
+     */
+    const uint8_t completed_command = ctap_request_in_progress ?
+                                      current_ctap_command : command;
+    const uint8_t completed_subcommand = ctap_request_in_progress ?
+                                         current_ctap_subcommand : 0xFF;
+    const uint8_t completed_permissions = ctap_request_in_progress ?
+                                          current_ctap_permissions : 0;
+
     ctap_request_in_progress = false;
     current_ctap_command = 0;
     current_ctap_subcommand = 0xFF;
     current_ctap_permissions = 0;
-    fk_ctap_event_push_locked(FK_CTAP_EVENT_FINISH, command,
-                              subcommand, permissions, status);
+    fk_ctap_event_push_locked(FK_CTAP_EVENT_FINISH, completed_command,
+                              completed_subcommand, completed_permissions, status);
     portEXIT_CRITICAL(&fk_ctap_event_mux);
 }
 
@@ -1073,10 +1114,25 @@ void fidokey_ctaphid_cancel_received(void)
                                 current_ctap_permissions : 0;
 
     /* Snapshot the active request and enqueue CANCEL atomically. */
+    host_cancel_requested = true;
     fk_ctap_event_push_locked(FK_CTAP_EVENT_CANCEL, command,
                               subcommand, permissions, 0);
 
     portEXIT_CRITICAL(&fk_ctap_event_mux);
+
+    /* Wake a worker that is currently waiting for touch confirmation. */
+    fidokey_presence_cancel();
+}
+
+bool fidokey_ctap_cancel_requested(void)
+{
+    bool cancelled;
+
+    portENTER_CRITICAL(&fk_ctap_event_mux);
+    cancelled = host_cancel_requested;
+    portEXIT_CRITICAL(&fk_ctap_event_mux);
+
+    return cancelled;
 }
 
 static void show_live_status(fk_status_t status)
@@ -1142,6 +1198,10 @@ static bool fk_is_authentication_pin_token(const fk_ctap_event_t *event)
 static void begin_authentication_workflow(void)
 {
     cancel_latched = false;
+    presence_prompt_active = false;
+    presence_touch_active = false;
+    presence_touch_ignore_until_release = false;
+    presence_confirmed = false;
     workflow_active = true;
     terminal_status_pending = false;
     wrong_pin_notice_pending = false;
@@ -1198,7 +1258,8 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
 
     if (fk_is_user_operation(event->command)) {
         if (result == CTAP2_ERR_PUAT_REQUIRED ||
-            result == CTAP2_ERR_PIN_NOT_SET) {
+            result == CTAP2_ERR_PIN_NOT_SET ||
+            result == CTAP2_ERR_PIN_AUTH_INVALID) {
             /* Only a real MC/GA request can request the authentication PIN UI. */
             workflow_active = true;
             terminal_status_pending = false;
@@ -1298,6 +1359,81 @@ static void process_ctap_event(const fk_ctap_event_t *event)
 
 }
 
+
+static bool handle_presence_touch(bool down)
+{
+    const uint32_t now = board_millis();
+    const bool pending = fidokey_presence_is_pending();
+
+    if (pending && !presence_confirmed) {
+        if (!presence_prompt_active) {
+            presence_prompt_active = true;
+            presence_touch_active = false;
+            /* A finger already on the glass cannot approve a new request. */
+            presence_touch_ignore_until_release = down;
+            presence_last_redraw = 0;
+            show_live_status(FK_STATUS_CONFIRM);
+            status_dirty = true;
+        }
+
+        if (presence_touch_ignore_until_release) {
+            if (!down) {
+                presence_touch_ignore_until_release = false;
+                status_dirty = true;
+            }
+        } else if (down) {
+            if (!presence_touch_active) {
+                presence_touch_active = true;
+                presence_touch_started = now;
+                presence_last_redraw = now;
+                status_dirty = true;
+            }
+
+            if (now - presence_touch_started >= FK_PRESENCE_HOLD_MS) {
+                presence_confirmed = true;
+                presence_prompt_active = false;
+                presence_touch_active = false;
+                presence_touch_ignore_until_release = true;
+                fidokey_presence_confirm();
+                show_live_status(FK_STATUS_PROCESSING);
+            } else if (now - presence_last_redraw >= FK_PRESENCE_REDRAW_MS) {
+                presence_last_redraw = now;
+                status_dirty = true;
+            }
+        } else if (presence_touch_active) {
+            /* Releasing early resets the one-second confirmation. */
+            presence_touch_active = false;
+            status_dirty = true;
+        }
+
+        return true;
+    }
+
+    if (presence_prompt_active) {
+        /* Consume the release that ended/cancelled the prompt; do not click UI. */
+        presence_prompt_active = false;
+        presence_touch_active = false;
+        presence_touch_ignore_until_release = down;
+        if (view == FK_VIEW_STATUS && status_screen == FK_STATUS_CONFIRM) {
+            status_dirty = true;
+        }
+        return true;
+    }
+
+    if (presence_confirmed && !pending) {
+        presence_confirmed = false;
+    }
+
+    if (presence_touch_ignore_until_release) {
+        if (!down) {
+            presence_touch_ignore_until_release = false;
+        }
+        return true;
+    }
+
+    return false;
+}
+
 static void poll_fido_status(void)
 {
     const uint32_t now = board_millis();
@@ -1308,7 +1444,7 @@ static void poll_fido_status(void)
     }
 
     if (workflow_active) {
-        if (is_req_button_pending()) {
+        if (fidokey_presence_is_pending() && !presence_confirmed) {
             show_live_status(FK_STATUS_CONFIRM);
         } else if (status_screen == FK_STATUS_CONFIRM) {
             show_live_status(FK_STATUS_PROCESSING);
@@ -1377,6 +1513,18 @@ static void fidokey_ui_task(void *arg)
         int y = 0;
         const bool down = fk_touch_get_point(&x, &y);
 
+        /* Poll CTAP first so a newly requested presence prompt owns the touch. */
+        poll_fido_status();
+
+        if (handle_presence_touch(down)) {
+            touch_was_down = down;
+            if (view == FK_VIEW_STATUS && status_dirty) {
+                draw_status();
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
         if (down) {
             if (!touch_was_down) {
                 last_touch_ms = board_millis();
@@ -1396,7 +1544,6 @@ static void fidokey_ui_task(void *arg)
         }
 
         touch_was_down = down;
-        poll_fido_status();
         if (view == FK_VIEW_STATUS && status_dirty) {
             draw_status();
         }
@@ -1444,6 +1591,11 @@ static void fidokey_startup_task(void *arg)
 
 int picokey_init(void)
 {
+    if (!fidokey_presence_init()) {
+        printf("FidoKey: failed to initialize touch-presence service\n");
+        return -1;
+    }
+
     /*
      * TinyUSB is installed, but the SDK has not started its USB processing
      * loop yet. Wait for a dedicated, large-stack initializer so the first

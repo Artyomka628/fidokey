@@ -45,6 +45,11 @@ __attribute__((weak)) void fidokey_ctap_request_finished(
     (void)status;
 }
 
+__attribute__((weak)) bool fidokey_ctap_cancel_requested(void)
+{
+    return false;
+}
+
 const bool _btrue = true, _bfalse = false;
 
 int cbor_reset();
@@ -67,6 +72,7 @@ const uint8_t aaguid[16] = { 0x89, 0xFB, 0x94, 0xB7, 0x06, 0xC9, 0x36, 0x73, 0x9
 const uint8_t *cbor_data = NULL;
 size_t cbor_len = 0;
 uint8_t cbor_cmd = 0;
+static uint8_t cbor_request_buffer[CTAP_MAX_PACKET_SIZE];
 
 int cbor_parse(uint8_t cmd, const uint8_t *data, size_t len) {
     if (len == 0 && cmd == CTAPHID_CBOR) {
@@ -139,6 +145,16 @@ void *cbor_thread(void *arg) {
         }
 
         apdu.sw = (uint16_t)cbor_parse(cbor_cmd, cbor_data, cbor_len);
+
+        /*
+         * A CANCEL may arrive while the authenticator is executing. Report
+         * KEEPALIVE_CANCEL for the original CBOR request, not a late result.
+         */
+        if (cbor_cmd == CTAPHID_CBOR && fidokey_ctap_cancel_requested()) {
+            apdu.sw = CTAP2_ERR_KEEPALIVE_CANCEL;
+            res_APDU_size = 0;
+        }
+
         uint8_t ctap_status = (uint8_t)apdu.sw;
         if (apdu.sw == 0) {
             DEBUG_DATA(res_APDU, res_APDU_size);
@@ -169,13 +185,20 @@ void *cbor_thread(void *arg) {
 }
 
 int cbor_process(uint8_t last_cmd, const uint8_t *data, size_t len) {
-    cbor_data = data;
+    if ((data == NULL && len != 0) || len > sizeof(cbor_request_buffer)) {
+        return -CTAP1_ERR_INVALID_LEN;
+    }
+
+    if (len > 0) {
+        memcpy(cbor_request_buffer, data, len);
+    }
+    cbor_data = cbor_request_buffer;
     cbor_len = len;
     cbor_cmd = last_cmd;
 
-    if (last_cmd == CTAPHID_CBOR && data != NULL && len > 0) {
-        /* Record the request before the USB task can receive a CANCEL packet. */
-        fidokey_ctap_request_started(data[0], data, len);
+    if (last_cmd == CTAPHID_CBOR && len > 0) {
+        /* Keep request bytes stable until the asynchronous worker finishes. */
+        fidokey_ctap_request_started(cbor_data[0], cbor_data, len);
     }
 
     ctap_resp->init.data[0] = 0;
