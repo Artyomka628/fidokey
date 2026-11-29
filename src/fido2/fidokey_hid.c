@@ -640,22 +640,16 @@ void send_keepalive() {
 void driver_exec_finished_hid(uint16_t size_next) {
     if (thread_type == 2 && fidokey_ctap_request_pending) {
         /*
-         * CTAPHID CBOR prepends a zero transport status byte. CTAP2 command
-         * errors are returned as the first byte of the CBOR payload (0x00-0x3F);
-         * successful command responses begin with a CBOR map or are empty.
+         * CTAPHID CBOR responses start with the CTAP status byte itself:
+         * 0x00 means success, while values such as 0x31 (PIN_INVALID) and
+         * 0x36 (PUAT_REQUIRED) are reported directly in this first byte.
          */
-        uint8_t ctap_status = 0; /* CTAP2_OK */
-        if (size_next > 1) {
-            const uint8_t response_status = ctap_resp->init.data[1];
-            if (response_status < 0x40) {
-                ctap_status = response_status;
-            }
-        }
+        const uint8_t ctap_status = ctap_resp->init.data[0];
 
         fidokey_ctap_request_finished(
             fidokey_ctap_request_command,
-            size_next > 1 ? ctap_resp->init.data + 1 : NULL,
-            size_next > 1 ? size_next - 1 : 0,
+            size_next > 0 ? ctap_resp->init.data : NULL,
+            size_next,
             ctap_status);
         fidokey_ctap_request_pending = false;
     }
