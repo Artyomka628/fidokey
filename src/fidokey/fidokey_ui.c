@@ -106,6 +106,10 @@ static fk_ctap_event_t fk_ctap_events[FK_CTAP_EVENT_CAPACITY];
 static uint8_t fk_ctap_event_head;
 static uint8_t fk_ctap_event_tail;
 static portMUX_TYPE fk_ctap_event_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool ctap_request_in_progress;
+static uint8_t current_ctap_command;
+static uint8_t current_ctap_subcommand;
+static uint8_t current_ctap_permissions;
 
 static size_t utf8_chars(const char *text)
 {
@@ -976,12 +980,10 @@ static bool get_client_pin_fields(const uint8_t *data, size_t length,
     return found_subcommand;
 }
 
-static void fk_ctap_event_push(uint8_t type, uint8_t command,
-                               uint8_t subcommand, uint8_t permissions,
-                               uint8_t status)
+static void fk_ctap_event_push_locked(uint8_t type, uint8_t command,
+                                      uint8_t subcommand, uint8_t permissions,
+                                      uint8_t status)
 {
-    portENTER_CRITICAL(&fk_ctap_event_mux);
-
     const uint8_t next = (uint8_t)((fk_ctap_event_head + 1) %
                                    FK_CTAP_EVENT_CAPACITY);
     if (next == fk_ctap_event_tail) {
@@ -998,7 +1000,14 @@ static void fk_ctap_event_push(uint8_t type, uint8_t command,
         .status = status
     };
     fk_ctap_event_head = next;
+}
 
+static void fk_ctap_event_push(uint8_t type, uint8_t command,
+                               uint8_t subcommand, uint8_t permissions,
+                               uint8_t status)
+{
+    portENTER_CRITICAL(&fk_ctap_event_mux);
+    fk_ctap_event_push_locked(type, command, subcommand, permissions, status);
     portEXIT_CRITICAL(&fk_ctap_event_mux);
 }
 
@@ -1032,8 +1041,14 @@ void fidokey_ctap_request_started(uint8_t command,
         get_client_pin_fields(data, length, &subcommand, &permissions);
     }
 
-    fk_ctap_event_push(FK_CTAP_EVENT_START, command,
-                       subcommand, permissions, 0);
+    portENTER_CRITICAL(&fk_ctap_event_mux);
+    ctap_request_in_progress = true;
+    current_ctap_command = command;
+    current_ctap_subcommand = subcommand;
+    current_ctap_permissions = permissions;
+    fk_ctap_event_push_locked(FK_CTAP_EVENT_START, command,
+                              subcommand, permissions, 0);
+    portEXIT_CRITICAL(&fk_ctap_event_mux);
 }
 
 void fidokey_ctap_request_finished(uint8_t command,
@@ -1047,32 +1062,33 @@ void fidokey_ctap_request_finished(uint8_t command,
         get_client_pin_fields(data, length, &subcommand, &permissions);
     }
 
-    fk_ctap_event_push(FK_CTAP_EVENT_FINISH, command,
-                       subcommand, permissions, status);
+    portENTER_CRITICAL(&fk_ctap_event_mux);
+    ctap_request_in_progress = false;
+    current_ctap_command = 0;
+    current_ctap_subcommand = 0xFF;
+    current_ctap_permissions = 0;
+    fk_ctap_event_push_locked(FK_CTAP_EVENT_FINISH, command,
+                              subcommand, permissions, status);
+    portEXIT_CRITICAL(&fk_ctap_event_mux);
 }
 
 /* Called directly by the USB HID parser when CTAPHID_CANCEL is received. */
 void fidokey_ctaphid_cancel_received(void)
 {
-    uint8_t command = 0;
-    uint8_t subcommand = 0xFF;
-    uint8_t permissions = 0;
+    portENTER_CRITICAL(&fk_ctap_event_mux);
 
-    /*
-     * cbor_process() records the active payload before the USB task can
-     * receive CANCEL, so this snapshot also covers a very fast cancellation
-     * that arrives before the card worker has started.
-     */
-    if (cbor_cmd == CTAPHID_CBOR && cbor_data != NULL && cbor_len > 0) {
-        command = cbor_data[0];
-        if (command == CTAP_CLIENT_PIN) {
-            get_client_pin_fields(cbor_data, cbor_len,
-                                  &subcommand, &permissions);
-        }
-    }
+    const uint8_t command = ctap_request_in_progress ?
+                             current_ctap_command : 0;
+    const uint8_t subcommand = ctap_request_in_progress ?
+                               current_ctap_subcommand : 0xFF;
+    const uint8_t permissions = ctap_request_in_progress ?
+                                current_ctap_permissions : 0;
 
-    fk_ctap_event_push(FK_CTAP_EVENT_CANCEL, command,
-                       subcommand, permissions, 0);
+    /* Snapshot the active request and enqueue CANCEL atomically. */
+    fk_ctap_event_push_locked(FK_CTAP_EVENT_CANCEL, command,
+                              subcommand, permissions, 0);
+
+    portEXIT_CRITICAL(&fk_ctap_event_mux);
 }
 
 static void show_live_status(fk_status_t status)
@@ -1236,9 +1252,15 @@ static void process_ctap_event(const fk_ctap_event_t *event)
         const bool cancelled_auth_request =
             fk_is_user_operation(event->command) ||
             fk_is_authentication_pin_token(event);
+        const bool cancelled_management_request =
+            event->command == CTAP_CREDENTIAL_MGMT ||
+            (event->command == CTAP_CLIENT_PIN &&
+             event->subcommand == 0x09 &&
+             (event->permissions & (CTAP_PERMISSION_MC | CTAP_PERMISSION_GA)) == 0);
 
-        if (workflow_active || terminal_status_pending ||
-            wrong_pin_notice_pending || cancelled_auth_request) {
+        if (!cancelled_management_request &&
+            (workflow_active || terminal_status_pending ||
+             wrong_pin_notice_pending || cancelled_auth_request)) {
             printf("FidoKey: CTAPHID_CANCEL received during authentication\n");
             cancel_latched = true;
             workflow_active = false;
