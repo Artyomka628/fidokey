@@ -1176,8 +1176,16 @@ static void poll_fido_status(void)
                 }
             }
 
-            /* Ignore auxiliary commands for status purposes, but let them extend a pending result. */
-            if (terminal_status_pending) {
+            /*
+             * getKeyAgreement is intentionally not displayed as a PIN prompt,
+             * but it is the first step of a browser PIN flow. It must cancel a
+             * pending success from an earlier CTAP exchange so that success
+             * cannot flash before the browser asks for the PIN.
+             */
+            if (terminal_status_pending &&
+                active_ctap_command == CTAP_CLIENT_PIN) {
+                terminal_status_pending = false;
+                workflow_active = true;
                 workflow_last_activity = now;
             }
 
