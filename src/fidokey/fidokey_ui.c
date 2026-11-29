@@ -1142,7 +1142,7 @@ void fidokey_ctaphid_cancel_received(void)
         /* Wake a worker that is currently waiting for touch confirmation. */
         fidokey_presence_cancel();
     } else {
-        printf("FidoKey: ignoring CTAPHID_CANCEL without active CTAP request\\n");
+        printf("FidoKey: ignoring CTAPHID_CANCEL without active CTAP request\n");
     }
 }
 
