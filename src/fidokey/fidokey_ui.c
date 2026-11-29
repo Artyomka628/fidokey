@@ -1054,7 +1054,25 @@ void fidokey_ctap_request_finished(uint8_t command,
 /* Called directly by the USB HID parser when CTAPHID_CANCEL is received. */
 void fidokey_ctaphid_cancel_received(void)
 {
-    fk_ctap_event_push(FK_CTAP_EVENT_CANCEL, 0, 0xFF, 0, 0);
+    uint8_t command = 0;
+    uint8_t subcommand = 0xFF;
+    uint8_t permissions = 0;
+
+    /*
+     * cbor_process() records the active payload before the USB task can
+     * receive CANCEL, so this snapshot also covers a very fast cancellation
+     * that arrives before the card worker has started.
+     */
+    if (cbor_cmd == CTAPHID_CBOR && cbor_data != NULL && cbor_len > 0) {
+        command = cbor_data[0];
+        if (command == CTAP_CLIENT_PIN) {
+            get_client_pin_fields(cbor_data, cbor_len,
+                                  &subcommand, &permissions);
+        }
+    }
+
+    fk_ctap_event_push(FK_CTAP_EVENT_CANCEL, command,
+                       subcommand, permissions, 0);
 }
 
 static void show_live_status(fk_status_t status)
@@ -1215,8 +1233,12 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
 static void process_ctap_event(const fk_ctap_event_t *event)
 {
     if (event->type == FK_CTAP_EVENT_CANCEL) {
+        const bool cancelled_auth_request =
+            fk_is_user_operation(event->command) ||
+            fk_is_authentication_pin_token(event);
+
         if (workflow_active || terminal_status_pending ||
-            wrong_pin_notice_pending) {
+            wrong_pin_notice_pending || cancelled_auth_request) {
             printf("FidoKey: CTAPHID_CANCEL received during authentication\n");
             cancel_latched = true;
             workflow_active = false;

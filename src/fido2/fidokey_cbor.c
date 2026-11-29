@@ -138,10 +138,6 @@ void *cbor_thread(void *arg) {
             break;
         }
 
-        if (cbor_cmd == CTAPHID_CBOR && cbor_data != NULL && cbor_len > 0) {
-            fidokey_ctap_request_started(cbor_data[0], cbor_data, cbor_len);
-        }
-
         apdu.sw = (uint16_t)cbor_parse(cbor_cmd, cbor_data, cbor_len);
         uint8_t ctap_status = (uint8_t)apdu.sw;
         if (apdu.sw == 0) {
@@ -176,6 +172,12 @@ int cbor_process(uint8_t last_cmd, const uint8_t *data, size_t len) {
     cbor_data = data;
     cbor_len = len;
     cbor_cmd = last_cmd;
+
+    if (last_cmd == CTAPHID_CBOR && data != NULL && len > 0) {
+        /* Record the request before the USB task can receive a CANCEL packet. */
+        fidokey_ctap_request_started(data[0], data, len);
+    }
+
     ctap_resp->init.data[0] = 0;
     res_APDU = ctap_resp->init.data + 1;
     res_APDU_size = 0;
