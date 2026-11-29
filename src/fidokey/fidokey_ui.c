@@ -35,7 +35,7 @@ extern int resetPersistentPinUvAuthToken(void);
 #define FK_VISIBLE_KEYS 10
 #define FK_PIN_MAX 63
 #define FK_STATUS_MS 2600
-#define FK_WORKFLOW_SETTLE_MS 1000
+#define FK_WORKFLOW_SETTLE_MS 2500
 #define FK_LIST_TOP 40
 #define FK_LIST_ROW_HEIGHT 16
 #define FK_LIST_ROW_GAP 6
@@ -134,57 +134,89 @@ static void scan_resident_keys(void)
 {
     key_count = 0;
 
+    size_t rp_records = 0;
+    size_t credential_records = 0;
+
     /*
-     * EF_CRED stores the RP hash in clear metadata. Match it with EF_RP,
-     * which stores the printable RP ID. This lists each credential separately
-     * without trying to decrypt credential data before the user enters a PIN.
+     * EF_RP layout: credential count (1 byte), RP ID hash (32 bytes),
+     * then the UTF-8 RP ID. EF_CRED starts with the same 32-byte hash,
+     * followed by the 42-byte resident-key marker and encrypted credential.
+     *
+     * Enumerate RP records first, then associate only valid resident
+     * credentials. This avoids treating ordinary non-resident credentials
+     * as saved passkeys and uses the exact layout written by credential_store().
      */
-    for (uint16_t i = 0; i < MAX_RESIDENT_CREDENTIALS; ++i) {
-        file_t *credential_file = search_dynamic_file((uint16_t)(EF_CRED + i));
-        if (!file_has_data(credential_file) || file_get_size(credential_file) < 32) {
-            continue;
-        }
-
-        const uint8_t *rp_hash = file_get_data(credential_file);
-        file_t *rp_file = NULL;
-        for (uint16_t j = 0; j < MAX_RESIDENT_CREDENTIALS; ++j) {
-            file_t *candidate = search_dynamic_file((uint16_t)(EF_RP + j));
-            if (!file_has_data(candidate) || file_get_size(candidate) < 33) {
-                continue;
-            }
-            if (memcmp(file_get_data(candidate) + 1, rp_hash, 32) == 0) {
-                rp_file = candidate;
-                break;
-            }
-        }
-
-        if (!rp_file || key_count >= sizeof(key_items) / sizeof(key_items[0])) {
+    for (uint16_t rp_index = 0; rp_index < MAX_RESIDENT_CREDENTIALS; ++rp_index) {
+        file_t *rp_file = search_dynamic_file((uint16_t)(EF_RP + rp_index));
+        if (!file_has_data(rp_file) || file_get_size(rp_file) <= 33) {
             continue;
         }
 
         const uint8_t *rp_data = file_get_data(rp_file);
-        size_t rp_len = file_get_size(rp_file) - 33;
-        if (rp_len == 0) {
+        if (rp_data == NULL || rp_data[0] == 0) {
+            continue;
+        }
+        rp_records++;
+
+        const uint8_t *rp_hash = rp_data + 1;
+        size_t rp_id_len = file_get_size(rp_file) - 33;
+        if (rp_id_len == 0) {
             continue;
         }
 
-        fk_key_item_t *item = &key_items[key_count++];
-        memset(item, 0, sizeof(*item));
-        item->credential_fid = credential_file->fid;
-        item->rp_fid = rp_file->fid;
-        item->credential_count = rp_data[0];
-        if (rp_len >= sizeof(item->rp_id)) {
-            rp_len = sizeof(item->rp_id) - 1;
+        for (uint16_t credential_index = 0;
+             credential_index < MAX_RESIDENT_CREDENTIALS;
+             ++credential_index) {
+            file_t *credential_file =
+                search_dynamic_file((uint16_t)(EF_CRED + credential_index));
+            if (!file_has_data(credential_file) ||
+                file_get_size(credential_file) < 32 + CRED_RESIDENT_LEN) {
+                continue;
+            }
+
+            const uint8_t *credential_data = file_get_data(credential_file);
+            if (credential_data == NULL ||
+                memcmp(credential_data, rp_hash, 32) != 0) {
+                continue;
+            }
+
+            credential_records++;
+            if (!credential_is_resident(credential_data + 32,
+                                        file_get_size(credential_file) - 32)) {
+                continue;
+            }
+
+            if (key_count >= sizeof(key_items) / sizeof(key_items[0])) {
+                break;
+            }
+
+            fk_key_item_t *item = &key_items[key_count++];
+            memset(item, 0, sizeof(*item));
+            item->credential_fid = credential_file->fid;
+            item->rp_fid = rp_file->fid;
+            item->credential_count = rp_data[0];
+
+            if (rp_id_len >= sizeof(item->rp_id)) {
+                rp_id_len = sizeof(item->rp_id) - 1;
+            }
+            memcpy(item->rp_id, rp_data + 33, rp_id_len);
+            item->rp_id[rp_id_len] = '\0';
         }
-        memcpy(item->rp_id, rp_data + 33, rp_len);
-        item->rp_id[rp_len] = '\\0';
     }
 
     if (key_scroll >= key_count) {
         key_scroll = key_count > FK_VISIBLE_KEYS ? key_count - FK_VISIBLE_KEYS : 0;
     }
-}
 
+    static bool scan_logged;
+    if (!scan_logged || key_count > 0) {
+        printf("FidoKey: resident keys: dynamic=%u, RP records=%u, "
+               "matching credentials=%u, listed=%u\\n",
+               (unsigned)dynamic_files, (unsigned)rp_records,
+               (unsigned)credential_records, (unsigned)key_count);
+        scan_logged = true;
+    }
+}
 
 static void draw_key_list(void)
 {
@@ -927,8 +959,12 @@ static uint32_t current_request_fingerprint(void)
     hash = (hash ^ cbor_cmd) * 16777619u;
     hash = (hash ^ (uint32_t)cbor_len) * 16777619u;
 
-    const size_t bytes = cbor_len < 32 ? cbor_len : 32;
-    for (size_t i = 0; i < bytes; ++i) {
+    /*
+     * Hash the complete CTAP payload. The first 32 bytes are often identical
+     * across different WebAuthn requests (same RP and CBOR map prefix), which
+     * caused stale request types and unrelated results to share one status.
+     */
+    for (size_t i = 0; i < cbor_len; ++i) {
         hash = (hash ^ cbor_data[i]) * 16777619u;
     }
     return hash;
@@ -946,7 +982,7 @@ static fk_request_kind_t classify_current_request(void)
             if (!get_client_pin_subcommand(&subcommand)) return FK_REQUEST_IGNORED;
 
             switch (subcommand) {
-                case 0x02: return FK_REQUEST_PIN_PROMPT;  /* getKeyAgreement */
+                case 0x02: return FK_REQUEST_IGNORED;     /* getKeyAgreement is not a PIN prompt */
                 case 0x03: return FK_REQUEST_PIN_CHANGE; /* setPIN */
                 case 0x04: return FK_REQUEST_PIN_CHANGE; /* changePIN */
                 case 0x05: return FK_REQUEST_PIN_TOKEN;  /* getPINToken */
@@ -1054,13 +1090,13 @@ static void finish_ctap_request(void)
         case FK_REQUEST_USER_OPERATION:
         case FK_REQUEST_NEXT_ASSERTION:
             if (result == CTAP2_ERR_PUAT_REQUIRED ||
-                result == CTAP2_ERR_PIN_NOT_SET ||
-                result == CTAP2_ERR_PIN_AUTH_INVALID) {
-                /* The browser must obtain/setup a PIN before retrying the operation. */
+                result == CTAP2_ERR_PIN_NOT_SET) {
+                /* Only a missing PIN/token should prompt for PIN entry. */
                 workflow_active = true;
                 success_pending = false;
                 show_live_status(FK_STATUS_ENTER_PIN);
-            } else if (result == CTAP2_ERR_PIN_INVALID) {
+            } else if (result == CTAP2_ERR_PIN_INVALID ||
+                       result == CTAP2_ERR_PIN_AUTH_INVALID) {
                 workflow_active = false;
                 success_pending = false;
                 show_status(FK_STATUS_WRONG_PIN);
