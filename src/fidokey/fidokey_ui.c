@@ -35,7 +35,7 @@ extern int resetPersistentPinUvAuthToken(void);
 #define FK_VISIBLE_KEYS 10
 #define FK_PIN_MAX 63
 #define FK_STATUS_MS 2600
-#define FK_WORKFLOW_SETTLE_MS 2500
+#define FK_WORKFLOW_SETTLE_MS 300
 #define FK_LIST_TOP 40
 #define FK_LIST_ROW_HEIGHT 16
 #define FK_LIST_ROW_GAP 6
@@ -88,6 +88,8 @@ static bool startup_display_ready;
 static bool pending_old_pin_legacy;
 static fk_request_kind_t active_request_kind = FK_REQUEST_IGNORED;
 static uint32_t active_request_fingerprint;
+static uint8_t active_ctap_command;
+static uint8_t active_client_pin_subcommand;
 static bool workflow_active;
 static bool cancel_latched;
 static bool terminal_status_pending;
@@ -972,6 +974,19 @@ static uint32_t current_request_fingerprint(void)
     return hash;
 }
 
+static bool ctap_cancel_received(void)
+{
+    /*
+     * The SDK answers CTAPHID_CANCEL with CTAPHID_ERROR / 0x2D and also
+     * sets cancel_button. Check the actual HID response as well: the flag
+     * can be short-lived while the worker is leaving its presence wait.
+     */
+    return cancel_button ||
+           (ctap_resp != NULL &&
+            ctap_resp->init.cmd == CTAPHID_ERROR &&
+            ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL);
+}
+
 static fk_request_kind_t classify_current_request(void)
 {
     if (cbor_cmd != CTAPHID_CBOR || cbor_data == NULL || cbor_len == 0) {
@@ -1041,9 +1056,8 @@ static void finish_ctap_request(void)
     active_request_kind = FK_REQUEST_IGNORED;
     active_request_fingerprint = 0;
 
-    if (cancel_latched || cancel_button ||
+    if (cancel_latched || ctap_cancel_received() ||
         ctap_resp == NULL ||
-        ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
         ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED) {
         workflow_active = false;
         terminal_status_pending = false;
@@ -1052,6 +1066,9 @@ static void finish_ctap_request(void)
     }
 
     const uint8_t result = ctap_resp->init.data[0];
+    printf("FidoKey: CTAP done cmd=%02X sub=%02X kind=%u resp=%02X status=%02X\\n",
+           active_ctap_command, active_client_pin_subcommand,
+           (unsigned)completed_kind, ctap_resp->init.cmd, result);
 
     if (needs_power_cycle ||
         result == CTAP2_ERR_PIN_BLOCKED ||
@@ -1135,7 +1152,8 @@ static void poll_fido_status(void)
     const bool busy = is_busy();
     const uint32_t now = board_millis();
 
-    if (cancel_button && !cancel_latched) {
+    if (ctap_cancel_received() && !cancel_latched) {
+        printf("FidoKey: CTAPHID_CANCEL received\\n");
         cancel_latched = true;
         workflow_active = false;
         terminal_status_pending = false;
@@ -1147,6 +1165,16 @@ static void poll_fido_status(void)
         if (!previous_busy || fingerprint != active_request_fingerprint) {
             active_request_fingerprint = fingerprint;
             active_request_kind = classify_current_request();
+            active_ctap_command =
+                cbor_cmd == CTAPHID_CBOR && cbor_data != NULL && cbor_len > 0 ?
+                cbor_data[0] : 0;
+            active_client_pin_subcommand = 0;
+            if (active_ctap_command == CTAP_CLIENT_PIN) {
+                uint64_t subcommand = 0;
+                if (get_client_pin_subcommand(&subcommand)) {
+                    active_client_pin_subcommand = (uint8_t)subcommand;
+                }
+            }
 
             /* Ignore auxiliary commands for status purposes, but let them extend a pending result. */
             if (terminal_status_pending) {
