@@ -351,7 +351,7 @@ int driver_process_usb_packet_hid(uint16_t read) {
             if (MSG_LEN(ctap_req) != 0) {
                 return ctap_error(CTAP1_ERR_INVALID_LEN);
             }
-            if (ctap_req->cid == last_req.cid && last_cmd == CTAPHID_CBOR) {
+            if (ctap_req->cid == last_req.cid) {
                 msg_packet.len = msg_packet.current_len = 0;
                 last_packet_time = 0;
                 cancel_button = true;
