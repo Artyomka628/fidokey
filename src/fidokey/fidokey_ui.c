@@ -1194,6 +1194,11 @@ static bool fk_is_user_operation(uint8_t command)
            command == CTAP_GET_ASSERTION;
 }
 
+static bool fk_is_reset_operation(uint8_t command)
+{
+    return command == CTAP_RESET;
+}
+
 static bool fk_is_authentication_pin_token(const fk_ctap_event_t *event)
 {
     if (event->command != CTAP_CLIENT_PIN) {
@@ -1280,6 +1285,12 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
         } else {
             defer_terminal_status(FK_STATUS_ERROR);
         }
+        return;
+    }
+
+    if (fk_is_reset_operation(event->command)) {
+        defer_terminal_status(result == CTAP2_OK ?
+                              FK_STATUS_SUCCESS : FK_STATUS_ERROR);
         return;
     }
 
@@ -1402,6 +1413,20 @@ static void process_ctap_event(const fk_ctap_event_t *event)
 
     if (event->type == FK_CTAP_EVENT_START) {
         if (user_operation) {
+            /*
+             * Windows may retry GetAssertion while it is still preparing the
+             * PIN dialog. Do not clear an already active PIN challenge or
+             * flicker back to Processing on every retry.
+             */
+            if (workflow_active && pin_challenge_active) {
+                terminal_status_pending = false;
+                wrong_pin_notice_pending = false;
+                workflow_last_activity = board_millis();
+                show_live_status(FK_STATUS_ENTER_PIN);
+            } else {
+                begin_authentication_workflow();
+            }
+        } else if (fk_is_reset_operation(event->command)) {
             begin_authentication_workflow();
         } else if (key_agreement && workflow_active &&
                    pin_challenge_active) {
@@ -1428,6 +1453,7 @@ static void process_ctap_event(const fk_ctap_event_t *event)
 
     if (event->type == FK_CTAP_EVENT_FINISH &&
         (user_operation ||
+         fk_is_reset_operation(event->command) ||
          (auth_pin_token && workflow_active && pin_challenge_active) ||
          (key_agreement && workflow_active && pin_challenge_active &&
           event->status != CTAP2_OK))) {
