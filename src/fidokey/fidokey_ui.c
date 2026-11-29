@@ -1400,7 +1400,26 @@ static void process_ctap_event(const fk_ctap_event_t *event)
          * an authentication workflow and must not produce an auth-cancelled
          * screen. The START event is queued before CANCEL for an active flow.
          */
-        if (!cancelled_management_request && workflow_active) {
+        if (cancelled_management_request) {
+            /*
+             * A cancelled Windows key-management flow is not a failed login.
+             * It must still release any PIN prompt started by getKeyAgreement.
+             */
+            if (workflow_active) {
+                cancel_latched = false;
+                workflow_active = false;
+                pin_challenge_active = false;
+                terminal_status_pending = false;
+                wrong_pin_notice_pending = false;
+                if (view == FK_VIEW_STATUS) {
+                    view = return_view;
+                    render_current_view();
+                }
+            }
+            return;
+        }
+
+        if (workflow_active) {
             printf("FidoKey: CTAPHID_CANCEL received during authentication\n");
             cancel_latched = true;
             workflow_active = false;
