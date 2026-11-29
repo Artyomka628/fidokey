@@ -308,13 +308,9 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
         //else if (options.up == NULL) //5.7
         //rup = ptrue;
     }
-    if (pinUvAuthParam.present == false && file_has_data(ef_pin)) {
-        /*
-         * A configured PIN is the authenticator's user-verification method.
-         * Require a PIN/UV auth parameter whether "uv" is omitted, false,
-         * or true. This prevents PIN-less credential creation.
-         */
-        printf("FidoKey: MakeCredential requires PIN/UV token\\n");
+    if (pinUvAuthParam.present == false && options.uv == ptrue &&
+        file_has_data(ef_pin)) {
+        /* Ask the platform to obtain a PIN token when UV was requested. */
         CBOR_ERROR(CTAP2_ERR_PUAT_REQUIRED);
     }
     if (enterpriseAttestation > 0) {
