@@ -113,9 +113,9 @@ list(APPEND SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cmd_authenticate.c
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cmd_version.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido2/fidokey_cbor.c
-    ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cbor_reset.c
+    ${CMAKE_CURRENT_LIST_DIR}/src/fido2/fidokey_cbor_reset.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido2/fidokey_cbor_get_info.c
-    ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cbor_make_credential.c
+    ${CMAKE_CURRENT_LIST_DIR}/src/fido2/fidokey_cbor_make_credential.c
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/known_apps.c
     ${CMAKE_CURRENT_LIST_DIR}/src/fido2/fidokey_cbor_client_pin.c
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/credential.c
