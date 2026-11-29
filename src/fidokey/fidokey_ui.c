@@ -1117,10 +1117,20 @@ static void finish_ctap_request(void)
 
     switch (completed_kind) {
         case FK_REQUEST_PIN_PROMPT:
-            /* getKeyAgreement is not a request for the user's PIN. */
-            workflow_active = true;
-            terminal_status_pending = false;
-            show_live_status(FK_STATUS_PROCESSING);
+            if (result == CTAP2_OK) {
+                /*
+                 * getKeyAgreement completed successfully. The browser can now
+                 * ask the user for the PIN; do not report this step as final success.
+                 */
+                wrong_pin_notice_pending = false;
+                workflow_active = true;
+                terminal_status_pending = false;
+                workflow_last_activity = board_millis();
+                show_live_status(FK_STATUS_ENTER_PIN);
+            } else {
+                wrong_pin_notice_pending = false;
+                defer_terminal_status(FK_STATUS_ERROR);
+            }
             break;
 
         case FK_REQUEST_PIN_TOKEN:
