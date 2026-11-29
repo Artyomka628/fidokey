@@ -339,6 +339,8 @@ int cbor_client_pin(const uint8_t *data, size_t len) {
     CBOR_PARSE_MAP_END(map, 1);
 
     cbor_encoder_init(&encoder, ctap_resp->init.data + 1, CTAP_MAX_CBOR_PAYLOAD, 0);
+    printf("FidoKey: ClientPIN subcommand=%u protocol=%u\\n",
+           (unsigned)subcommand, (unsigned)pinUvAuthProtocol);
     if (subcommand == 0x0) {
         CBOR_ERROR(CTAP2_ERR_MISSING_PARAMETER);
     }
@@ -598,14 +600,14 @@ int cbor_client_pin(const uint8_t *data, size_t len) {
         pin_data[2] = 1; // New format indicator
         pin_derive_verifier(dhash, 16, pin_data + 3);
 
-        if (file_has_data(ef_minpin) && file_get_data(ef_minpin)[1] == 1 && ct_memcmp(pin_data + 3, file_get_data(ef_pin) + 3, 32) == 0) {
+        if (file_has_data(ef_minpin) && file_get_size(ef_minpin) >= 2 && file_get_data(ef_minpin)[1] == 1 && ct_memcmp(pin_data + 3, file_get_data(ef_pin) + 3, 32) == 0) {
             CBOR_ERROR(CTAP2_ERR_PIN_POLICY_VIOLATION);
         }
         file_put_data(ef_pin, pin_data, sizeof(pin_data));
 
         mbedtls_platform_zeroize(pin_data, sizeof(pin_data));
         mbedtls_platform_zeroize(dhash, sizeof(dhash));
-        if (file_has_data(ef_minpin) && file_get_data(ef_minpin)[1] == 1) {
+        if (file_has_data(ef_minpin) && file_get_size(ef_minpin) >= 2 && file_get_data(ef_minpin)[1] == 1) {
             uint8_t *tmpf = (uint8_t *) calloc(1, file_get_size(ef_minpin));
             memcpy(tmpf, file_get_data(ef_minpin), file_get_size(ef_minpin));
             tmpf[1] = 0;
@@ -724,7 +726,7 @@ int cbor_client_pin(const uint8_t *data, size_t len) {
 
         low_flash_available();
         file_t *ef_minpin = search_by_fid(EF_MINPINLEN, NULL, SPECIFY_EF);
-        if (file_has_data(ef_minpin) && file_get_data(ef_minpin)[1] == 1) {
+        if (file_has_data(ef_minpin) && file_get_size(ef_minpin) >= 2 && file_get_data(ef_minpin)[1] == 1) {
             CBOR_ERROR(CTAP2_ERR_PIN_INVALID);
         }
         uint8_t pinUvAuthToken_enc[32 + IV_SIZE], *pdata = NULL;
