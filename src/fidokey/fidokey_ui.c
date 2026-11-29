@@ -25,8 +25,6 @@ extern uint8_t cbor_cmd;
 extern const uint8_t *cbor_data;
 extern size_t cbor_len;
 /* Shared with the USB task; force fresh reads across ESP32 cores. */
-extern volatile bool cancel_button;
-extern volatile uint8_t last_cmd;
 
 extern int load_keydev(uint8_t key[32]);
 extern int encrypt_keydev_f1(const uint8_t keydev[32]);
@@ -65,13 +63,20 @@ typedef enum {
 } fk_status_t;
 
 typedef enum {
-    FK_REQUEST_IGNORED,
-    FK_REQUEST_PIN_PROMPT,
-    FK_REQUEST_PIN_TOKEN,
-    FK_REQUEST_PIN_CHANGE,
-    FK_REQUEST_USER_OPERATION,
-    FK_REQUEST_NEXT_ASSERTION
-} fk_request_kind_t;
+    FK_CTAP_EVENT_START,
+    FK_CTAP_EVENT_FINISH,
+    FK_CTAP_EVENT_CANCEL
+} fk_ctap_event_type_t;
+
+typedef struct {
+    uint8_t type;
+    uint8_t command;
+    uint8_t subcommand;
+    uint8_t permissions;
+    uint8_t status;
+} fk_ctap_event_t;
+
+#define FK_CTAP_EVENT_CAPACITY 32
 
 static fk_view_t view = FK_VIEW_KEYS;
 static fk_view_t return_view = FK_VIEW_KEYS;
@@ -85,22 +90,22 @@ static uint16_t selected_rp_fid;
 static char pin_input[FK_PIN_MAX + 1], new_pin[FK_PIN_MAX + 1];
 static uint8_t pending_old_pin_hash[16];
 static uint32_t status_started, last_touch_ms;
-static bool previous_busy, touch_was_down, status_dirty;
+static bool touch_was_down, status_dirty;
 static int touch_start_x, touch_start_y, touch_last_x, touch_last_y;
 static bool startup_display_ready;
 static bool pending_old_pin_legacy;
-static fk_request_kind_t active_request_kind = FK_REQUEST_IGNORED;
-static uint32_t active_request_fingerprint;
-static uint8_t active_ctap_command;
-static uint8_t active_client_pin_subcommand;
 static bool workflow_active;
 static bool cancel_latched;
 static bool terminal_status_pending;
 static fk_status_t pending_terminal_status;
-static uint8_t last_hid_command_seen;
 static uint32_t workflow_last_activity;
 static bool wrong_pin_notice_pending;
 static uint32_t wrong_pin_notice_started;
+
+static fk_ctap_event_t fk_ctap_events[FK_CTAP_EVENT_CAPACITY];
+static uint8_t fk_ctap_event_head;
+static uint8_t fk_ctap_event_tail;
+static portMUX_TYPE fk_ctap_event_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static size_t utf8_chars(const char *text)
 {
@@ -918,24 +923,28 @@ static bool cbor_skip_value(const uint8_t *data, size_t length, size_t *offset, 
     return false;
 }
 
-static bool get_client_pin_subcommand(uint64_t *subcommand)
+static bool get_client_pin_fields(const uint8_t *data, size_t length,
+                                    uint8_t *subcommand, uint8_t *permissions)
 {
-    if (cbor_data == NULL || cbor_len < 2 || cbor_data[0] != CTAP_CLIENT_PIN) {
+    *subcommand = 0xFF;
+    *permissions = 0;
+
+    if (data == NULL || length < 2 || data[0] != CTAP_CLIENT_PIN) {
         return false;
     }
 
-    const uint8_t *payload = cbor_data + 1;
-    const size_t payload_length = cbor_len - 1;
+    const uint8_t *payload = data + 1;
+    const size_t payload_length = length - 1;
     size_t offset = 0;
     uint8_t major = 0;
     uint64_t pairs = 0;
 
-    if (!cbor_read_head(payload, payload_length, &offset, &major, &pairs) || major != 5) {
+    if (!cbor_read_head(payload, payload_length, &offset, &major, &pairs) ||
+        major != 5 || pairs > payload_length) {
         return false;
     }
 
-    if (pairs > payload_length) return false;
-
+    bool found_subcommand = false;
     for (uint64_t i = 0; i < pairs; ++i) {
         uint8_t key_major = 0;
         uint64_t key = 0;
@@ -944,100 +953,111 @@ static bool get_client_pin_subcommand(uint64_t *subcommand)
             return false;
         }
 
-        if (key == 0x02) {
+        if (key == 0x02 || key == 0x09) {
             uint8_t value_major = 0;
             uint64_t value = 0;
-            if (!cbor_read_head(payload, payload_length, &offset, &value_major, &value) ||
-                value_major != 0) {
+            if (!cbor_read_head(payload, payload_length, &offset,
+                                &value_major, &value) || value_major != 0 ||
+                value > UINT8_MAX) {
                 return false;
             }
-            *subcommand = value;
-            return true;
-        }
 
-        if (!cbor_skip_value(payload, payload_length, &offset, 0)) return false;
-    }
-
-    return false;
-}
-
-static uint32_t current_request_fingerprint(void)
-{
-    if (cbor_cmd != CTAPHID_CBOR || cbor_data == NULL || cbor_len == 0) return 0;
-
-    uint32_t hash = 2166136261u;
-    hash = (hash ^ cbor_cmd) * 16777619u;
-    hash = (hash ^ (uint32_t)cbor_len) * 16777619u;
-
-    /*
-     * Hash the complete CTAP payload. The first 32 bytes are often identical
-     * across different WebAuthn requests (same RP and CBOR map prefix), which
-     * caused stale request types and unrelated results to share one status.
-     */
-    for (size_t i = 0; i < cbor_len; ++i) {
-        hash = (hash ^ cbor_data[i]) * 16777619u;
-    }
-    return hash;
-}
-
-static bool ctap_cancel_received(void)
-{
-    /*
-     * Use the live HID command and SDK cancellation flag only. The response
-     * buffer is reused and can still contain a previous CTAPHID_ERROR.
-     */
-    const uint8_t hid_command = last_cmd;
-    const bool new_cancel_command =
-        hid_command == CTAPHID_CANCEL &&
-        last_hid_command_seen != CTAPHID_CANCEL;
-    last_hid_command_seen = hid_command;
-
-    const bool exchange_active = previous_busy || workflow_active || is_busy();
-    if (!exchange_active) {
-        return false;
-    }
-
-    return cancel_button || new_cancel_command;
-}
-
-static fk_request_kind_t classify_current_request(void)
-{
-    if (cbor_cmd != CTAPHID_CBOR || cbor_data == NULL || cbor_len == 0) {
-        return FK_REQUEST_IGNORED;
-    }
-
-    switch (cbor_data[0]) {
-        case CTAP_CLIENT_PIN: {
-            uint64_t subcommand = 0;
-            if (!get_client_pin_subcommand(&subcommand)) return FK_REQUEST_IGNORED;
-
-            switch (subcommand) {
-                case 0x02: return FK_REQUEST_PIN_PROMPT;  /* getKeyAgreement starts the PIN exchange */
-                case 0x03: return FK_REQUEST_PIN_CHANGE; /* setPIN */
-                case 0x04: return FK_REQUEST_PIN_CHANGE; /* changePIN */
-                case 0x05: return FK_REQUEST_PIN_TOKEN;  /* getPINToken */
-                case 0x09: return FK_REQUEST_PIN_TOKEN;  /* token with permissions */
-                default: return FK_REQUEST_IGNORED;
+            if (key == 0x02) {
+                *subcommand = (uint8_t)value;
+                found_subcommand = true;
+            } else {
+                *permissions = (uint8_t)value;
             }
+        } else if (!cbor_skip_value(payload, payload_length, &offset, 0)) {
+            return false;
         }
-
-        case CTAP_MAKE_CREDENTIAL:
-        case CTAP_GET_ASSERTION:
-            return FK_REQUEST_USER_OPERATION;
-
-        case CTAP_GET_NEXT_ASSERTION:
-            return FK_REQUEST_NEXT_ASSERTION;
-
-        case CTAP_RESET:
-        case CTAP_CREDENTIAL_MGMT:
-            return FK_REQUEST_IGNORED;
-
-        default:
-            return FK_REQUEST_IGNORED;
     }
+
+    return found_subcommand;
 }
 
-static void show_live_status(fk_status_t status)
+static void fk_ctap_event_push(uint8_t type, uint8_t command,
+                               uint8_t subcommand, uint8_t permissions,
+                               uint8_t status)
+{
+    portENTER_CRITICAL(&fk_ctap_event_mux);
+
+    const uint8_t next = (uint8_t)((fk_ctap_event_head + 1) %
+                                   FK_CTAP_EVENT_CAPACITY);
+    if (next == fk_ctap_event_tail) {
+        /* Retain the newest event if the UI task was briefly starved. */
+        fk_ctap_event_tail = (uint8_t)((fk_ctap_event_tail + 1) %
+                                       FK_CTAP_EVENT_CAPACITY);
+    }
+
+    fk_ctap_events[fk_ctap_event_head] = (fk_ctap_event_t) {
+        .type = type,
+        .command = command,
+        .subcommand = subcommand,
+        .permissions = permissions,
+        .status = status
+    };
+    fk_ctap_event_head = next;
+
+    portEXIT_CRITICAL(&fk_ctap_event_mux);
+}
+
+static bool fk_ctap_event_pop(fk_ctap_event_t *event)
+{
+    bool available = false;
+
+    portENTER_CRITICAL(&fk_ctap_event_mux);
+    if (fk_ctap_event_tail != fk_ctap_event_head) {
+        *event = fk_ctap_events[fk_ctap_event_tail];
+        fk_ctap_event_tail = (uint8_t)((fk_ctap_event_tail + 1) %
+                                       FK_CTAP_EVENT_CAPACITY);
+        available = true;
+    }
+    portEXIT_CRITICAL(&fk_ctap_event_mux);
+
+    return available;
+}
+
+/*
+ * These callbacks are invoked by the CTAP worker itself, so short requests
+ * cannot disappear between UI polling intervals.
+ */
+void fidokey_ctap_request_started(uint8_t command,
+                                 const uint8_t *data, size_t length)
+{
+    uint8_t subcommand = 0xFF;
+    uint8_t permissions = 0;
+
+    if (command == CTAP_CLIENT_PIN) {
+        get_client_pin_fields(data, length, &subcommand, &permissions);
+    }
+
+    fk_ctap_event_push(FK_CTAP_EVENT_START, command,
+                       subcommand, permissions, 0);
+}
+
+void fidokey_ctap_request_finished(uint8_t command,
+                                  const uint8_t *data, size_t length,
+                                  uint8_t status)
+{
+    uint8_t subcommand = 0xFF;
+    uint8_t permissions = 0;
+
+    if (command == CTAP_CLIENT_PIN) {
+        get_client_pin_fields(data, length, &subcommand, &permissions);
+    }
+
+    fk_ctap_event_push(FK_CTAP_EVENT_FINISH, command,
+                       subcommand, permissions, status);
+}
+
+/* Called directly by the USB HID parser when CTAPHID_CANCEL is received. */
+void fidokey_ctaphid_cancel_received(void)
+{
+    fk_ctap_event_push(FK_CTAP_EVENT_CANCEL, 0, 0xFF, 0, 0);
+}
+
+static void show_live_status(fk_status_t status)static void show_live_status(fk_status_t status)
 {
     if (view == FK_VIEW_PIN || view == FK_VIEW_DELETE_CONFIRM ||
         view == FK_VIEW_RESET_CONFIRM) {
@@ -1074,36 +1094,59 @@ static void show_wrong_pin_notice(void)
     show_live_status(FK_STATUS_WRONG_PIN);
 }
 
-static void finish_ctap_request(void)
+static bool fk_is_user_operation(uint8_t command)
 {
-    const fk_request_kind_t completed_kind = active_request_kind;
-    active_request_kind = FK_REQUEST_IGNORED;
-    active_request_fingerprint = 0;
+    return command == CTAP_MAKE_CREDENTIAL ||
+           command == CTAP_GET_ASSERTION ||
+           command == CTAP_GET_NEXT_ASSERTION;
+}
 
-    if (cancel_latched || ctap_cancel_received() ||
-        (ctap_resp != NULL &&
-         (ctap_resp->init.data[0] == CTAP2_ERR_KEEPALIVE_CANCEL ||
-          ctap_resp->init.data[0] == CTAP2_ERR_USER_ACTION_TIMEOUT ||
-          ctap_resp->init.data[0] == CTAP2_ERR_OPERATION_DENIED))) {
+static bool fk_is_authentication_pin_token(const fk_ctap_event_t *event)
+{
+    if (event->command != CTAP_CLIENT_PIN) {
+        return false;
+    }
+
+    /* CTAP 2.0 getPINToken grants MC+GA by definition. */
+    if (event->subcommand == 0x05) {
+        return true;
+    }
+
+    /* CTAP 2.1 permissioned token: only MC/GA is an authentication flow. */
+    return event->subcommand == 0x09 &&
+           (event->permissions & (CTAP_PERMISSION_MC | CTAP_PERMISSION_GA)) != 0;
+}
+
+static void begin_authentication_workflow(void)
+{
+    cancel_latched = false;
+    workflow_active = true;
+    terminal_status_pending = false;
+    wrong_pin_notice_pending = false;
+    workflow_last_activity = board_millis();
+    show_live_status(FK_STATUS_PROCESSING);
+}
+
+static void finish_authentication_request(const fk_ctap_event_t *event)
+{
+    const uint8_t result = event->status;
+
+    printf("FidoKey: CTAP done cmd=%02X sub=%02X permissions=%02X status=%02X\n",
+           event->command, event->subcommand, event->permissions, result);
+
+    if (cancel_latched) {
+        return;
+    }
+
+    if (result == CTAP2_ERR_KEEPALIVE_CANCEL ||
+        result == CTAP2_ERR_USER_ACTION_TIMEOUT ||
+        result == CTAP2_ERR_OPERATION_DENIED) {
         workflow_active = false;
         terminal_status_pending = false;
         wrong_pin_notice_pending = false;
         show_status(FK_STATUS_CANCELLED);
         return;
     }
-
-    if (ctap_resp == NULL) {
-        workflow_active = false;
-        terminal_status_pending = false;
-        wrong_pin_notice_pending = false;
-        show_status(FK_STATUS_ERROR);
-        return;
-    }
-
-    const uint8_t result = ctap_resp->init.data[0];
-    printf("FidoKey: CTAP done cmd=%02X sub=%02X kind=%u resp=%02X status=%02X\n",
-           active_ctap_command, active_client_pin_subcommand,
-           (unsigned)completed_kind, ctap_resp->init.cmd, result);
 
     if (needs_power_cycle ||
         result == CTAP2_ERR_PIN_BLOCKED ||
@@ -1115,183 +1158,113 @@ static void finish_ctap_request(void)
         return;
     }
 
-    switch (completed_kind) {
-        case FK_REQUEST_PIN_PROMPT:
-            if (result == CTAP2_OK) {
-                /*
-                 * getKeyAgreement completed successfully. The browser can now
-                 * ask the user for the PIN; do not report this step as final success.
-                 */
-                wrong_pin_notice_pending = false;
-                workflow_active = true;
-                terminal_status_pending = false;
-                workflow_last_activity = board_millis();
-                show_live_status(FK_STATUS_ENTER_PIN);
-            } else {
-                wrong_pin_notice_pending = false;
-                defer_terminal_status(FK_STATUS_ERROR);
-            }
-            break;
-
-        case FK_REQUEST_PIN_TOKEN:
-            if (result == CTAP2_ERR_PIN_INVALID) {
-                /* Show the error briefly, then keep the workflow waiting for a retry. */
-                show_wrong_pin_notice();
-            } else if (result == CTAP2_OK) {
-                /* A valid PIN token is an intermediate step, not authentication success. */
-                wrong_pin_notice_pending = false;
-                workflow_active = true;
-                terminal_status_pending = false;
-                workflow_last_activity = board_millis();
-                show_live_status(FK_STATUS_PROCESSING);
-            } else {
-                wrong_pin_notice_pending = false;
-                defer_terminal_status(FK_STATUS_ERROR);
-            }
-            break;
-
-        case FK_REQUEST_PIN_CHANGE:
-            if (result == CTAP2_OK) {
-                /* setPIN/changePIN is only a setup step; the browser may continue. */
-                workflow_active = true;
-                terminal_status_pending = false;
-                workflow_last_activity = board_millis();
-                show_live_status(FK_STATUS_PROCESSING);
-            } else {
-                defer_terminal_status(result == CTAP2_ERR_PIN_INVALID ?
-                                      FK_STATUS_WRONG_PIN : FK_STATUS_ERROR);
-            }
-            break;
-
-        case FK_REQUEST_USER_OPERATION:
-        case FK_REQUEST_NEXT_ASSERTION:
-            if (result == CTAP2_ERR_PUAT_REQUIRED ||
-                result == CTAP2_ERR_PIN_NOT_SET) {
-                /* Keep the PIN prompt visible until the CTAP ClientPIN exchange starts. */
-                wrong_pin_notice_pending = false;
-                workflow_active = true;
-                terminal_status_pending = false;
-                workflow_last_activity = board_millis();
-                show_live_status(FK_STATUS_ENTER_PIN);
-            } else if (result == CTAP2_ERR_PIN_INVALID) {
-                show_wrong_pin_notice();
-            } else if (result == CTAP2_ERR_PIN_AUTH_INVALID) {
-                wrong_pin_notice_pending = false;
-                /* Invalid token/auth parameter is not a request to enter the PIN again. */
-                defer_terminal_status(FK_STATUS_ERROR);
-            } else if (result == CTAP2_OK) {
-                /* A successful MC/GA is only a candidate until the CTAP sequence goes quiet. */
-                wrong_pin_notice_pending = false;
-                defer_terminal_status(FK_STATUS_SUCCESS);
-            } else if (result == CTAP2_ERR_OPERATION_PENDING ||
-                       result == CTAP2_ERR_USER_ACTION_PENDING) {
-                wrong_pin_notice_pending = false;
-                workflow_active = true;
-                terminal_status_pending = false;
-                workflow_last_activity = board_millis();
-                show_live_status(FK_STATUS_PROCESSING);
-            } else {
-                wrong_pin_notice_pending = false;
-                defer_terminal_status(FK_STATUS_ERROR);
-            }
-            break;
-
-        case FK_REQUEST_IGNORED:
-        default:
-            break;
-    }
-}
-static void poll_fido_status(void)
-{
-    const bool busy = is_busy();
-    const uint32_t now = board_millis();
-
-    if (ctap_cancel_received() && !cancel_latched) {
-        printf("FidoKey: CTAPHID_CANCEL received\n");
-        cancel_latched = true;
-        workflow_active = false;
-        terminal_status_pending = false;
-        wrong_pin_notice_pending = false;
-        show_status(FK_STATUS_CANCELLED);
-    }
-
-    if (busy) {
-        const uint32_t fingerprint = current_request_fingerprint();
-        if (!previous_busy || fingerprint != active_request_fingerprint) {
-            active_request_fingerprint = fingerprint;
-            active_request_kind = classify_current_request();
-            active_ctap_command =
-                cbor_cmd == CTAPHID_CBOR && cbor_data != NULL && cbor_len > 0 ?
-                cbor_data[0] : 0;
-            active_client_pin_subcommand = 0;
-            if (active_ctap_command == CTAP_CLIENT_PIN) {
-                uint64_t subcommand = 0;
-                if (get_client_pin_subcommand(&subcommand)) {
-                    active_client_pin_subcommand = (uint8_t)subcommand;
-                }
-            }
-
-            /*
-             * getKeyAgreement is intentionally not displayed as a PIN prompt,
-             * but it is the first step of a browser PIN flow. It must cancel a
-             * pending success from an earlier CTAP exchange so that success
-             * cannot flash before the browser asks for the PIN.
-             */
-            if (terminal_status_pending &&
-                active_ctap_command == CTAP_CLIENT_PIN) {
-                terminal_status_pending = false;
-                workflow_active = true;
-                workflow_last_activity = now;
-            }
-
-            if (active_request_kind != FK_REQUEST_IGNORED) {
-                cancel_latched = false;
-                workflow_active = true;
-                workflow_last_activity = now;
-                terminal_status_pending = false;
-            }
+    if (fk_is_authentication_pin_token(event)) {
+        if (result == CTAP2_ERR_PIN_INVALID) {
+            show_wrong_pin_notice();
+        } else if (result == CTAP2_OK) {
+            /* The PIN token is only an intermediate step; GetAssertion follows. */
+            workflow_active = true;
+            terminal_status_pending = false;
+            wrong_pin_notice_pending = false;
+            workflow_last_activity = board_millis();
+            show_live_status(FK_STATUS_PROCESSING);
+        } else {
+            defer_terminal_status(FK_STATUS_ERROR);
         }
-
-        if (!cancel_latched) {
-            if (wrong_pin_notice_pending &&
-                now - wrong_pin_notice_started < FK_WRONG_PIN_NOTICE_MS) {
-                show_live_status(FK_STATUS_WRONG_PIN);
-            } else {
-                wrong_pin_notice_pending = false;
-                if (is_req_button_pending()) {
-                    show_live_status(FK_STATUS_CONFIRM);
-                } else {
-                    switch (active_request_kind) {
-                        case FK_REQUEST_PIN_PROMPT:
-                        case FK_REQUEST_USER_OPERATION:
-                        case FK_REQUEST_PIN_TOKEN:
-                        case FK_REQUEST_PIN_CHANGE:
-                        case FK_REQUEST_NEXT_ASSERTION:
-                            show_live_status(FK_STATUS_PROCESSING);
-                            break;
-                        case FK_REQUEST_IGNORED:
-                        default:
-                            break;
-                    }
-                }
-            }
-        }
-
-        previous_busy = true;
         return;
     }
 
-    if (previous_busy) {
-        previous_busy = false;
-        finish_ctap_request();
+    if (fk_is_user_operation(event->command)) {
+        if (result == CTAP2_ERR_PUAT_REQUIRED ||
+            result == CTAP2_ERR_PIN_NOT_SET) {
+            /* Only a real MC/GA request can request the authentication PIN UI. */
+            workflow_active = true;
+            terminal_status_pending = false;
+            wrong_pin_notice_pending = false;
+            workflow_last_activity = board_millis();
+            show_live_status(FK_STATUS_ENTER_PIN);
+        } else if (result == CTAP2_ERR_PIN_INVALID) {
+            show_wrong_pin_notice();
+        } else if (result == CTAP2_ERR_PIN_AUTH_INVALID) {
+            defer_terminal_status(FK_STATUS_ERROR);
+        } else if (result == CTAP2_OK) {
+            defer_terminal_status(FK_STATUS_SUCCESS);
+        } else if (result == CTAP2_ERR_OPERATION_PENDING ||
+                   result == CTAP2_ERR_USER_ACTION_PENDING) {
+            workflow_active = true;
+            terminal_status_pending = false;
+            wrong_pin_notice_pending = false;
+            workflow_last_activity = board_millis();
+            show_live_status(FK_STATUS_PROCESSING);
+        } else {
+            defer_terminal_status(FK_STATUS_ERROR);
+        }
+        return;
     }
 
-    if (cancel_latched && !is_req_button_pending()) {
-        /* The SDK's wait_button loop has finished; do not carry CANCEL into the next request. */
-        cancel_button = false;
+    /* getKeyAgreement, CredentialManagement, PIN setup/change and config
+       commands deliberately do not create authentication status transitions. */
+    if (event->command == CTAP_CLIENT_PIN &&
+        event->subcommand == 0x02 &&
+        workflow_active &&
+        result != CTAP2_OK) {
+        defer_terminal_status(FK_STATUS_ERROR);
+    }
+}
+
+static void process_ctap_event(const fk_ctap_event_t *event)
+{
+    const uint32_t now = board_millis();
+
+    if (event->type == FK_CTAP_EVENT_CANCEL) {
+        if (workflow_active || terminal_status_pending ||
+            wrong_pin_notice_pending) {
+            printf("FidoKey: CTAPHID_CANCEL received during authentication\n");
+            cancel_latched = true;
+            workflow_active = false;
+            terminal_status_pending = false;
+            wrong_pin_notice_pending = false;
+            show_status(FK_STATUS_CANCELLED);
+        }
+        return;
+    }
+
+    const bool user_operation = fk_is_user_operation(event->command);
+    const bool auth_pin_token = fk_is_authentication_pin_token(event);
+
+    if (event->type == FK_CTAP_EVENT_START) {
+        if (user_operation || auth_pin_token) {
+            begin_authentication_workflow();
+        }
+        return;
+    }
+
+    if (event->type == FK_CTAP_EVENT_FINISH &&
+        (user_operation || auth_pin_token ||
+         (event->command == CTAP_CLIENT_PIN &&
+          event->subcommand == 0x02 && workflow_active))) {
+        finish_authentication_request(event);
+    }
+
+    (void)now;
+}
+
+static void poll_fido_status(void)
+{
+    const uint32_t now = board_millis();
+    fk_ctap_event_t event;
+
+    while (fk_ctap_event_pop(&event)) {
+        process_ctap_event(&event);
     }
 
     if (workflow_active) {
+        if (is_req_button_pending()) {
+            show_live_status(FK_STATUS_CONFIRM);
+        } else if (status_screen == FK_STATUS_CONFIRM) {
+            show_live_status(FK_STATUS_PROCESSING);
+        }
+
         if (wrong_pin_notice_pending &&
             now - wrong_pin_notice_started >= FK_WRONG_PIN_NOTICE_MS) {
             wrong_pin_notice_pending = false;
@@ -1309,7 +1282,7 @@ static void poll_fido_status(void)
         }
 
         if (now - workflow_last_activity > 90000) {
-            /* The browser abandoned the operation without sending CTAPHID_CANCEL. */
+            /* The browser abandoned the operation without sending CANCEL. */
             terminal_status_pending = false;
             workflow_active = false;
             wrong_pin_notice_pending = false;
@@ -1329,7 +1302,8 @@ static void poll_fido_status(void)
         render_current_view();
     }
 }
-static void fidokey_ui_task(void *arg)
+
+static void fidokey_ui_task(void *arg)static void fidokey_ui_task(void *arg)
 {
     (void)arg;
 
@@ -1340,10 +1314,10 @@ static void fidokey_ui_task(void *arg)
 
     scan_resident_keys();
 
-    /* Drop any stale cancellation state left before the UI task starts. */
-    last_hid_command_seen = last_cmd;
-    cancel_button = false;
+    /* Start with an empty UI-side authentication state. */
     cancel_latched = false;
+    workflow_active = false;
+    terminal_status_pending = false;
     wrong_pin_notice_pending = false;
 
     view = FK_VIEW_KEYS;

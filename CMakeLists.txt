@@ -81,6 +81,12 @@ endif()
 set(USB_ITF_HID 1)
 include(pico-keys-sdk/pico_keys_sdk_import.cmake)
 
+# Replace the SDK HID source with the local copy that reports CTAPHID_CANCEL.
+list(FILTER PICO_KEYS_SOURCES EXCLUDE REGEX "/src/usb/hid/hid\\.c$")
+list(APPEND PICO_KEYS_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/src/fido2/fidokey_hid.c
+)
+
 if(NOT ESP_PLATFORM)
     set(SOURCES ${PICO_KEYS_SOURCES})
 endif()
@@ -92,7 +98,7 @@ list(APPEND SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cmd_register.c
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cmd_authenticate.c
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cmd_version.c
-    ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cbor.c
+    ${CMAKE_CURRENT_LIST_DIR}/src/fido2/fidokey_cbor.c
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cbor_reset.c
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cbor_get_info.c
     ${CMAKE_CURRENT_LIST_DIR}/pico-fido/src/fido/cbor_make_credential.c
