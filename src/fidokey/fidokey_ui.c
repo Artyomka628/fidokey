@@ -1057,7 +1057,7 @@ void fidokey_ctaphid_cancel_received(void)
     fk_ctap_event_push(FK_CTAP_EVENT_CANCEL, 0, 0xFF, 0, 0);
 }
 
-static void show_live_status(fk_status_t status)static void show_live_status(fk_status_t status)
+static void show_live_status(fk_status_t status)
 {
     if (view == FK_VIEW_PIN || view == FK_VIEW_DELETE_CONFIRM ||
         view == FK_VIEW_RESET_CONFIRM) {
@@ -1214,8 +1214,6 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
 
 static void process_ctap_event(const fk_ctap_event_t *event)
 {
-    const uint32_t now = board_millis();
-
     if (event->type == FK_CTAP_EVENT_CANCEL) {
         if (workflow_active || terminal_status_pending ||
             wrong_pin_notice_pending) {
@@ -1246,7 +1244,6 @@ static void process_ctap_event(const fk_ctap_event_t *event)
         finish_authentication_request(event);
     }
 
-    (void)now;
 }
 
 static void poll_fido_status(void)
@@ -1303,7 +1300,7 @@ static void poll_fido_status(void)
     }
 }
 
-static void fidokey_ui_task(void *arg)static void fidokey_ui_task(void *arg)
+static void fidokey_ui_task(void *arg)
 {
     (void)arg;
 

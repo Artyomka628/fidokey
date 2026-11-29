@@ -143,8 +143,10 @@ void *cbor_thread(void *arg) {
         }
 
         apdu.sw = (uint16_t)cbor_parse(cbor_cmd, cbor_data, cbor_len);
+        uint8_t ctap_status = (uint8_t)apdu.sw;
         if (apdu.sw == 0) {
             DEBUG_DATA(res_APDU, res_APDU_size);
+            ctap_status = res_APDU[-1];
         }
         else {
             if (apdu.sw >= CTAP1_ERR_INVALID_CHANNEL) {
@@ -157,9 +159,9 @@ void *cbor_thread(void *arg) {
         }
 
         if (cbor_cmd == CTAPHID_CBOR && cbor_data != NULL && cbor_len > 0) {
-            /* res_APDU[-1] is the CTAP status byte, before HID may advance ctap_resp. */
+            /* Capture the protocol result before USB response buffers are advanced. */
             fidokey_ctap_request_finished(cbor_data[0], cbor_data, cbor_len,
-                                          (uint8_t)res_APDU[-1]);
+                                          ctap_status);
         }
 
         finished_data_size = res_APDU_size + 1;
