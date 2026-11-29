@@ -1263,8 +1263,28 @@ static void process_ctap_event(const fk_ctap_event_t *event)
     const bool auth_pin_token = fk_is_authentication_pin_token(event);
 
     if (event->type == FK_CTAP_EVENT_START) {
-        if (user_operation || auth_pin_token) {
+        if (user_operation) {
             begin_authentication_workflow();
+        } else if (event->command == CTAP_CLIENT_PIN &&
+                   event->subcommand == 0x02 && workflow_active) {
+            /*
+             * getKeyAgreement starts the authenticator-side PIN exchange.
+             * It follows the initial MC/GA request and arrives before the
+             * encrypted PIN/token request. Show the PIN prompt here rather
+             * than treating the preceding CTAP2_OK as the end of the flow.
+             */
+            terminal_status_pending = false;
+            wrong_pin_notice_pending = false;
+            workflow_last_activity = board_millis();
+            show_live_status(FK_STATUS_ENTER_PIN);
+        } else if (auth_pin_token) {
+            /*
+             * Keep the PIN prompt visible while the host submits getPINToken.
+             * The prompt is replaced by Processing only after token success.
+             */
+            if (!(workflow_active && status_screen == FK_STATUS_ENTER_PIN)) {
+                begin_authentication_workflow();
+            }
         }
         return;
     }
