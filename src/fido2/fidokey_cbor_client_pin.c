@@ -416,7 +416,7 @@ int cbor_client_pin(const uint8_t *data, size_t len) {
             minPin = *file_get_data(ef_minpin);
         }
         if (pin_len < minPin) {
-            printf("FidoKey: rejected PIN length %u (minimum %u)\\n",
+            printf("FidoKey: rejected PIN length %u (minimum %u)\n",
                    (unsigned)pin_len, (unsigned)minPin);
             mbedtls_platform_zeroize(paddedNewPin, sizeof(paddedNewPin));
             CBOR_ERROR(CTAP2_ERR_PIN_POLICY_VIOLATION);
@@ -560,7 +560,7 @@ int cbor_client_pin(const uint8_t *data, size_t len) {
             minPin = *file_get_data(ef_minpin);
         }
         if (pin_len < minPin) {
-            printf("FidoKey: rejected PIN length %u (minimum %u)\\n",
+            printf("FidoKey: rejected PIN length %u (minimum %u)\n",
                    (unsigned)pin_len, (unsigned)minPin);
             mbedtls_platform_zeroize(paddedNewPin, sizeof(paddedNewPin));
             CBOR_ERROR(CTAP2_ERR_PIN_POLICY_VIOLATION);
