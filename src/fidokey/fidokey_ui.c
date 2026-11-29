@@ -1199,7 +1199,7 @@ static bool fk_is_reset_operation(uint8_t command)
     return command == CTAP_RESET;
 }
 
-static bool fk_is_authentication_pin_token(const fk_ctap_event_t *event)
+static bool fk_is_pin_token_request(const fk_ctap_event_t *event)
 {
     if (event->command != CTAP_CLIENT_PIN) {
         return false;
@@ -1210,9 +1210,25 @@ static bool fk_is_authentication_pin_token(const fk_ctap_event_t *event)
         return true;
     }
 
-    /* CTAP 2.1 permissioned token: only MC/GA is an authentication flow. */
-    return event->subcommand == 0x09 &&
+    /* CTAP 2.1 permissioned tokens may be used for auth or key management. */
+    return event->subcommand == 0x09 && event->permissions != 0;
+}
+
+static bool fk_is_authentication_pin_token(const fk_ctap_event_t *event)
+{
+    if (!fk_is_pin_token_request(event)) {
+        return false;
+    }
+
+    /* Legacy getPINToken grants MC+GA; permissioned tokens must request either. */
+    return event->subcommand == 0x05 ||
            (event->permissions & (CTAP_PERMISSION_MC | CTAP_PERMISSION_GA)) != 0;
+}
+
+static bool fk_is_pin_change_request(const fk_ctap_event_t *event)
+{
+    return event->command == CTAP_CLIENT_PIN &&
+           (event->subcommand == 0x03 || event->subcommand == 0x04);
 }
 
 static void begin_authentication_workflow(void)
@@ -1263,13 +1279,43 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
         return;
     }
 
-    if (fk_is_authentication_pin_token(event)) {
-        /*
-         * A successful ClientPIN command is not an authentication result.
-         * It belongs to this UI only after a real MC/GA request asked for PIN.
-         * Standalone PIN-token requests (for example from Windows key settings)
-         * are deliberately invisible to the authentication UI.
-         */
+    if (fk_is_pin_token_request(event)) {
+        if (!workflow_active || !pin_challenge_active) {
+            return;
+        }
+
+        if (result == CTAP2_ERR_PIN_INVALID) {
+            show_wrong_pin_notice();
+        } else if (result == CTAP2_OK &&
+                   fk_is_authentication_pin_token(event)) {
+            /* The PIN token is ready; wait for the real MC/GA result. */
+            pin_challenge_active = false;
+            terminal_status_pending = false;
+            wrong_pin_notice_pending = false;
+            workflow_last_activity = board_millis();
+            show_live_status(FK_STATUS_PROCESSING);
+        } else if (result == CTAP2_OK) {
+            /*
+             * A management-only token (for example CTAP_PERMISSION_CM) is
+             * not an authentication result. End the PIN UI without reporting
+             * a misleading success or leaving the display on Processing.
+             */
+            workflow_active = false;
+            pin_challenge_active = false;
+            terminal_status_pending = false;
+            wrong_pin_notice_pending = false;
+            cancel_latched = false;
+            if (view == FK_VIEW_STATUS) {
+                view = return_view;
+                render_current_view();
+            }
+        } else {
+            defer_terminal_status(FK_STATUS_ERROR);
+        }
+        return;
+    }
+
+    if (fk_is_pin_change_request(event)) {
         if (!workflow_active || !pin_challenge_active) {
             return;
         }
@@ -1277,11 +1323,16 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
         if (result == CTAP2_ERR_PIN_INVALID) {
             show_wrong_pin_notice();
         } else if (result == CTAP2_OK) {
+            /* PIN setup/change is complete, but is not a login success. */
+            workflow_active = false;
             pin_challenge_active = false;
             terminal_status_pending = false;
             wrong_pin_notice_pending = false;
-            workflow_last_activity = board_millis();
-            show_live_status(FK_STATUS_PROCESSING);
+            cancel_latched = false;
+            if (view == FK_VIEW_STATUS) {
+                view = return_view;
+                render_current_view();
+            }
         } else {
             defer_terminal_status(FK_STATUS_ERROR);
         }
@@ -1362,7 +1413,7 @@ static void process_ctap_event(const fk_ctap_event_t *event)
     }
 
     const bool user_operation = fk_is_user_operation(event->command);
-    const bool auth_pin_token = fk_is_authentication_pin_token(event);
+    const bool pin_token_request = fk_is_pin_token_request(event);
     const bool key_agreement =
         event->command == CTAP_CLIENT_PIN && event->subcommand == 0x02;
 
@@ -1414,39 +1465,50 @@ static void process_ctap_event(const fk_ctap_event_t *event)
     if (event->type == FK_CTAP_EVENT_START) {
         if (user_operation) {
             /*
-             * Windows may retry GetAssertion while it is still preparing the
-             * PIN dialog. Do not clear an already active PIN challenge or
-             * flicker back to Processing on every retry.
+             * Windows may retry GetAssertion while preparing or retrying the
+             * PIN dialog. Keep a wrong-PIN notice visible for its full duration.
              */
             if (workflow_active && pin_challenge_active) {
                 terminal_status_pending = false;
-                wrong_pin_notice_pending = false;
                 workflow_last_activity = board_millis();
-                show_live_status(FK_STATUS_ENTER_PIN);
+                if (!wrong_pin_notice_pending) {
+                    show_live_status(FK_STATUS_ENTER_PIN);
+                }
             } else {
                 begin_authentication_workflow();
             }
         } else if (fk_is_reset_operation(event->command)) {
             begin_authentication_workflow();
-        } else if (key_agreement && workflow_active &&
-                   pin_challenge_active) {
+        } else if (key_agreement) {
             /*
-             * getKeyAgreement is relevant only after MC/GA explicitly returned
-             * a PIN-required status. A pending success is not a PIN challenge:
-             * Windows may issue unrelated ClientPIN commands afterwards.
+             * Windows may start the PIN exchange directly after GetInfo when
+             * alwaysUv is advertised. Do not require a preceding MC/GA request:
+             * getKeyAgreement is itself the start of the PIN prompt workflow.
              */
+            if (!workflow_active) {
+                begin_authentication_workflow();
+            }
             pin_challenge_active = true;
             terminal_status_pending = false;
-            wrong_pin_notice_pending = false;
             workflow_last_activity = board_millis();
-            show_live_status(FK_STATUS_ENTER_PIN);
-        } else if (auth_pin_token &&
-                   workflow_active && pin_challenge_active) {
-            /* Keep the existing PIN prompt; token retrieval is intermediate. */
+            if (!wrong_pin_notice_pending) {
+                show_live_status(FK_STATUS_ENTER_PIN);
+            }
+        } else if (pin_token_request) {
+            /*
+             * Also accept hosts that begin directly with a PIN-token request,
+             * and include management-only permissioned tokens used by Windows
+             * Security Key settings.
+             */
+            if (!workflow_active) {
+                begin_authentication_workflow();
+            }
+            pin_challenge_active = true;
             terminal_status_pending = false;
-            wrong_pin_notice_pending = false;
             workflow_last_activity = board_millis();
-            show_live_status(FK_STATUS_ENTER_PIN);
+            if (!wrong_pin_notice_pending) {
+                show_live_status(FK_STATUS_ENTER_PIN);
+            }
         }
         return;
     }
@@ -1454,7 +1516,8 @@ static void process_ctap_event(const fk_ctap_event_t *event)
     if (event->type == FK_CTAP_EVENT_FINISH &&
         (user_operation ||
          fk_is_reset_operation(event->command) ||
-         (auth_pin_token && workflow_active && pin_challenge_active) ||
+         ((pin_token_request || fk_is_pin_change_request(event)) &&
+          workflow_active && pin_challenge_active) ||
          (key_agreement && workflow_active && pin_challenge_active &&
           event->status != CTAP2_OK))) {
         finish_authentication_request(event);
