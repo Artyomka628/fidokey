@@ -32,8 +32,15 @@ static portMUX_TYPE mutex = portMUX_INITIALIZER_UNLOCKED;
 #include "usb.h"
 
 extern void init_fido();
+
 __attribute__((weak)) void fidokey_ctaphid_cancel_received(void)
 {
+}
+
+/* Touch-presence implementation is linked only in the FidoKey firmware. */
+__attribute__((weak)) bool fidokey_presence_is_pending(void)
+{
+    return false;
 }
 
 bool is_nk = false;
@@ -575,7 +582,7 @@ void send_keepalive() {
     resp->cid = ctap_req->cid;
     resp->init.cmd = CTAPHID_KEEPALIVE;
     resp->init.bcntl = 1;
-    resp->init.data[0] = is_req_button_pending() ? 2 : 1;
+    resp->init.data[0] = (is_req_button_pending() || fidokey_presence_is_pending()) ? 2 : 1;
     //send_buffer_size[ITF_HID_CTAP] = 0;
     driver_write_hid(ITF_HID_CTAP, (const uint8_t *)resp, 64);
 }
