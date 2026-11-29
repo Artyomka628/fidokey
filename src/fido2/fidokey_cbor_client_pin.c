@@ -412,8 +412,14 @@ int cbor_client_pin(const uint8_t *data, size_t len) {
         }
         uint8_t minPin = 4;
         file_t *ef_minpin = search_by_fid(EF_MINPINLEN, NULL, SPECIFY_EF);
-        if (file_has_data(ef_minpin)) {
-            minPin = *file_get_data(ef_minpin);
+        if (file_has_data(ef_minpin) && file_get_size(ef_minpin) > 0) {
+            const uint8_t configuredMinPin = *file_get_data(ef_minpin);
+            if (configuredMinPin > minPin) {
+                minPin = configuredMinPin;
+            }
+        }
+        if (minPin < 4) {
+            minPin = 4;
         }
         if (pin_len < minPin) {
             printf("FidoKey: rejected PIN length %u (minimum %u)\n",
@@ -556,8 +562,14 @@ int cbor_client_pin(const uint8_t *data, size_t len) {
         }
         uint8_t minPin = 4;
         file_t *ef_minpin = search_by_fid(EF_MINPINLEN, NULL, SPECIFY_EF);
-        if (file_has_data(ef_minpin)) {
-            minPin = *file_get_data(ef_minpin);
+        if (file_has_data(ef_minpin) && file_get_size(ef_minpin) > 0) {
+            const uint8_t configuredMinPin = *file_get_data(ef_minpin);
+            if (configuredMinPin > minPin) {
+                minPin = configuredMinPin;
+            }
+        }
+        if (minPin < 4) {
+            minPin = 4;
         }
         if (pin_len < minPin) {
             printf("FidoKey: rejected PIN length %u (minimum %u)\n",
