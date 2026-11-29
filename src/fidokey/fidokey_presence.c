@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <stdio.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -62,7 +63,9 @@ void fidokey_presence_cancel(void)
 
 bool __wrap_check_user_presence(void)
 {
+    printf("FidoKey: CTAP user-presence check requested\\n");
     if (presence_events == NULL) {
+        printf("FidoKey: user-presence service is not initialized\\n");
         return false;
     }
 
@@ -98,6 +101,11 @@ bool __wrap_check_user_presence(void)
     presence_cancelled = false;
     portEXIT_CRITICAL(&presence_mux);
 
-    return (bits & FK_PRESENCE_CONFIRMED_BIT) != 0 &&
-           !cancelled && !host_cancelled;
+    const bool confirmed = (bits & FK_PRESENCE_CONFIRMED_BIT) != 0 &&
+                           !cancelled && !host_cancelled;
+    printf("FidoKey: user-presence result=%s (cancelled=%d timeout=%d)\\n",
+           confirmed ? "confirmed" : "denied",
+           (int)(cancelled || host_cancelled),
+           (int)((bits & (FK_PRESENCE_CONFIRMED_BIT | FK_PRESENCE_CANCELLED_BIT)) == 0));
+    return confirmed;
 }
