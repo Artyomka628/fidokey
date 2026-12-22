@@ -39,7 +39,7 @@ extern void fidokey_presence_cancel(void);
 #define FK_STATUS_MS 2600
 #define FK_PRESENCE_HOLD_MS 1000
 #define FK_PRESENCE_REDRAW_MS 50
-#define FK_WORKFLOW_SETTLE_MS 500
+#define FK_WORKFLOW_SETTLE_MS 1500
 #define FK_WRONG_PIN_NOTICE_MS 1400
 #define FK_LIST_TOP 40
 #define FK_LIST_ROW_HEIGHT 16
@@ -1148,7 +1148,7 @@ bool fidokey_ctap_cancel_requested(void)
 
 static void show_live_status(fk_status_t status)
 {
-    if (status != FK_STATUS_CONFIRM &&
+    if (status != FK_STATUS_CONFIRM && status != FK_STATUS_ENTER_PIN &&
         (view == FK_VIEW_PIN || view == FK_VIEW_DELETE_CONFIRM ||
          view == FK_VIEW_RESET_CONFIRM)) {
         return;
@@ -1170,7 +1170,6 @@ static void defer_terminal_status(fk_status_t status)
     terminal_status_pending = true;
     pending_terminal_status = status;
     workflow_last_activity = board_millis();
-    show_live_status(FK_STATUS_PROCESSING);
 }
 
 static void show_wrong_pin_notice(void)
@@ -1227,7 +1226,6 @@ static void begin_authentication_workflow(void)
     terminal_status_pending = false;
     wrong_pin_notice_pending = false;
     workflow_last_activity = board_millis();
-    show_live_status(FK_STATUS_PROCESSING);
 }
 
 static void finish_authentication_request(const fk_ctap_event_t *event)
@@ -1414,15 +1412,20 @@ static void process_ctap_event(const fk_ctap_event_t *event)
     if (event->type == FK_CTAP_EVENT_START) {
         if (user_operation) {
             /*
-             * Windows may retry GetAssertion while it is still preparing the
-             * PIN dialog. Do not clear an already active PIN challenge or
-             * flicker back to Processing on every retry.
+             * Hosts may issue several MakeCredential/GetAssertion requests
+             * while preparing a single authentication. Keep them in the same
+             * workflow and wait for a PIN/presence request or a settled result.
              */
-            if (workflow_active && pin_challenge_active) {
-                terminal_status_pending = false;
-                wrong_pin_notice_pending = false;
+            if (workflow_active) {
                 workflow_last_activity = board_millis();
-                show_live_status(FK_STATUS_ENTER_PIN);
+                if (pin_challenge_active) {
+                    if (!wrong_pin_notice_pending) {
+                        terminal_status_pending = false;
+                        show_live_status(FK_STATUS_ENTER_PIN);
+                    }
+                } else {
+                    terminal_status_pending = false;
+                }
             } else {
                 begin_authentication_workflow();
             }
@@ -1436,17 +1439,19 @@ static void process_ctap_event(const fk_ctap_event_t *event)
              * Windows may issue unrelated ClientPIN commands afterwards.
              */
             pin_challenge_active = true;
-            terminal_status_pending = false;
-            wrong_pin_notice_pending = false;
             workflow_last_activity = board_millis();
-            show_live_status(FK_STATUS_ENTER_PIN);
+            if (!wrong_pin_notice_pending) {
+                terminal_status_pending = false;
+                show_live_status(FK_STATUS_ENTER_PIN);
+            }
         } else if (auth_pin_token &&
                    workflow_active && pin_challenge_active) {
             /* Keep the existing PIN prompt; token retrieval is intermediate. */
-            terminal_status_pending = false;
-            wrong_pin_notice_pending = false;
             workflow_last_activity = board_millis();
-            show_live_status(FK_STATUS_ENTER_PIN);
+            if (!wrong_pin_notice_pending) {
+                terminal_status_pending = false;
+                show_live_status(FK_STATUS_ENTER_PIN);
+            }
         }
         return;
     }
