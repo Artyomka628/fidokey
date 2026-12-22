@@ -1293,8 +1293,18 @@ static void finish_authentication_request(const fk_ctap_event_t *event)
     }
 
     if (fk_is_user_operation(event->command)) {
-        if (result == CTAP2_ERR_PUAT_REQUIRED ||
-            result == CTAP2_ERR_PIN_NOT_SET ||
+        if (result == CTAP2_ERR_PIN_NOT_SET) {
+            workflow_active = false;
+            pin_challenge_active = false;
+            terminal_status_pending = false;
+            wrong_pin_notice_pending = false;
+            if (view == FK_VIEW_STATUS &&
+                (status_screen == FK_STATUS_PROCESSING ||
+                 status_screen == FK_STATUS_ENTER_PIN)) {
+                view = return_view;
+                render_current_view();
+            }
+        } else if (result == CTAP2_ERR_PUAT_REQUIRED ||
             result == CTAP2_ERR_PIN_AUTH_INVALID) {
             /* Only a real MC/GA request can request the authentication PIN UI. */
             workflow_active = true;

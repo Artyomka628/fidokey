@@ -300,6 +300,15 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
         CBOR_ERROR(CTAP2_ERR_UNSUPPORTED_ALGORITHM);
     }
 
+    if (pinUvAuthParam.present == false && file_has_data(ef_pin)) {
+        /*
+         * Ask the client for a PIN/UV token before validating options that
+         * are not part of the PIN dialog flow.
+         */
+        printf("FidoKey: MakeCredential requires PIN/UV token\\n");
+        CBOR_ERROR(CTAP2_ERR_PUAT_REQUIRED);
+    }
+
     if (options.present) {
         /* UV is supported through the PIN/UV auth token. */
         if (options.up != NULL) { //5.6
@@ -307,15 +316,6 @@ int cbor_make_credential(const uint8_t *data, size_t len) {
         }
         //else if (options.up == NULL) //5.7
         //rup = ptrue;
-    }
-    if (pinUvAuthParam.present == false && file_has_data(ef_pin)) {
-        /*
-         * A configured PIN is the authenticator's user-verification method.
-         * Require a PIN/UV auth parameter whether "uv" is omitted, false,
-         * or true. This prevents PIN-less credential creation.
-         */
-        printf("FidoKey: MakeCredential requires PIN/UV token\\n");
-        CBOR_ERROR(CTAP2_ERR_PUAT_REQUIRED);
     }
     if (enterpriseAttestation > 0) {
         if (!(get_opts() & FIDO2_OPT_EA)) {
